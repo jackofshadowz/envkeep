@@ -118,7 +118,14 @@ eval "$(envkeep env my-app)"           # load the whole project into your shell
 ```bash
 envkeep set  my-app/STRIPE_KEY [value]   # add / update (hidden prompt if omitted)
 envkeep get  my-app/STRIPE_KEY           # print one value
+envkeep get  my-app/LOGIN --field URL    # print one extra field instead
+envkeep show my-app/STRIPE_KEY           # what's in here? (never prints values)
+envkeep doctor                           # check the setup for anything broken
 envkeep list [project] [--tag prod]      # names only (filter by tag, repeatable)
+# names are forgiving — case and separators (/ . _ - space) are interchangeable,
+# and `get`/`rm` also take the name as bare words:
+#   envkeep get "zone cloudflare email" == envkeep get zone/cloudflare/email
+#                                       == envkeep get zone cloudflare email
 envkeep folders                          # list projects
 envkeep env  my-app [--dotenv]           # export lines (or .env format)
 envkeep import ./path [--apply]          # scan .env files (dry-run by default)

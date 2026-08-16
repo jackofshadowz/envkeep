@@ -43,3 +43,56 @@ jobs:
           ./envkeep lock
           ./envkeep log --tail 10
           echo "smoke test passed"
+
+      - name: Name matching, metadata and diagnostics
+        run: |
+          set -euo pipefail
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/cfg2"
+          chmod +x envkeep
+          ./envkeep init --vault-dir "$RUNNER_TEMP/vault2"
+
+          # a name written with spaces, the way the app stores multi-word entries
+          ./envkeep set "zone cloudflare email" "tok-53"
+
+          # the same secret, addressed every way a person or agent might type it
+          test "$(./envkeep get zone cloudflare email)"   = "tok-53"   # bare words
+          test "$(./envkeep get zone/cloudflare/email)"   = "tok-53"   # slashes
+          test "$(./envkeep get Zone_Cloudflare-Email)"   = "tok-53"   # case + mixed
+          test "$(./envkeep get "zone cloudflare email")" = "tok-53"   # quoted
+
+          # a wrong name fails loudly and suggests the real one
+          ! ./envkeep get zone cloudflare emil 2>"$RUNNER_TEMP/err"
+          grep -q "Did you mean" "$RUNNER_TEMP/err"
+
+          # `set` updates the existing entry instead of making a near-duplicate
+          ./envkeep set "zone/cloudflare/email" "tok-53b"
+          test "$(./envkeep list | grep -c cloudflare)" = "1"
+          test "$(./envkeep get zone cloudflare email)" = "tok-53b"
+
+          # metadata: notes, fields, tags
+          ./envkeep note "zone cloudflare email" "rotate quarterly"
+          test "$(./envkeep note zone/cloudflare/email)" = "rotate quarterly"
+          ./envkeep field "zone cloudflare email" "api token=deadbeef"
+          ./envkeep field "zone cloudflare email" | grep -q "api token"
+          test "$(./envkeep field zone/cloudflare/email "api token")" = "deadbeef"
+          test "$(./envkeep get zone cloudflare email --field api-token)" = "deadbeef"
+          ./envkeep tag "zone cloudflare email" prod dns
+          ./envkeep tags | grep -q prod
+          ./envkeep list --tag prod | grep -q "zone cloudflare email"
+
+          # folders/env understand space-separated names too
+          ./envkeep folders | grep -q "zone cloudflare"
+          ./envkeep env "zone cloudflare" --dotenv | grep -q "^email=tok-53b$"
+
+          # show describes the entry without printing the value
+          ./envkeep show zone cloudflare email > "$RUNNER_TEMP/show"
+          grep -q "api token" "$RUNNER_TEMP/show"
+          ! grep -q "tok-53b" "$RUNNER_TEMP/show"
+          ! grep -q "deadbeef" "$RUNNER_TEMP/show"
+
+          ./envkeep doctor
+
+          # rm resolves loosely too, and actually removes
+          ./envkeep rm zone/cloudflare/email
+          ! ./envkeep get zone cloudflare email 2>/dev/null
+          echo "extended test passed"

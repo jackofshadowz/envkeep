@@ -56,6 +56,13 @@ Add a line to your repo's `CLAUDE.md` so every session knows where secrets live:
 ## Secrets
 Secrets live in **envkeep**, not in `.env`. To use one, run
 `envkeep get <project>/<KEY>` or load a project with `eval "$(envkeep env <project>)"`.
+Names are forgiving: case and separators (`/ . _ -` and spaces) are interchangeable,
+so `envkeep get zone cloudflare email` and `envkeep get "zone/cloudflare/email"` both
+work. `envkeep list` shows the exact names; a wrong name suggests the closest ones.
+`envkeep show <name>` describes an entry — value length and digest, extra field
+names, tags, note — without printing any secret, so check there before assuming the
+value is the credential you want; fetch a field with `envkeep get <name> --field KEY`.
+If something looks broken, `envkeep doctor` checks the whole setup in one pass.
 Never print secret values into the conversation — inject them via the environment.
 ```
 

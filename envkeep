@@ -24,11 +24,16 @@ __version__ = "1.0.0"
 
 import argparse
 import base64
+import contextlib
+import difflib
+import fcntl
+import functools
 import getpass
 import hashlib
 import hmac
 import json
 import os
+import re
 import secrets as _stdlib_secrets
 import shlex
 import shutil
@@ -59,6 +64,12 @@ ACCESS_LOG = CONFIG_DIR / "access.log"        # append-only audit trail (names, 
 ENC_IDENTITY = CONFIG_DIR / "identity.enc"    # passphrase-encrypted identity (when protected)
 SESSION_ID = CONFIG_DIR / ".session-identity" # decrypted identity for the unlocked window
 SESSION_EXP = CONFIG_DIR / ".session-exp"     # epoch when the unlock window ends
+CACHE_STAMP = CONFIG_DIR / ".cache-stamp"     # vault digest the Keychain cache reflects
+CACHE_INDEX = CONFIG_DIR / ".cache-index"     # names currently cached (names only)
+
+
+class Busy(Exception):
+    """Another envkeep process holds the vault write lock."""
 
 
 class Locked(Exception):
@@ -189,6 +200,55 @@ def vault_file(cfg: dict) -> Path:
 
 def recipients_file(cfg: dict) -> Path:
     return vault_dir(cfg) / "recipients.txt"
+
+
+def lock_file(cfg: dict) -> Path:
+    return vault_dir(cfg) / ".envkeep.lock"
+
+
+@contextlib.contextmanager
+def vault_lock(cfg: dict, timeout: float = 10.0):
+    """Hold an exclusive lock for a whole read-modify-write of the vault.
+
+    Every mutation decrypts, edits in memory, then re-encrypts the entire file.
+    Without this, two writers racing (the GUI and the CLI, or two agent shells)
+    both read the same starting state and the second one to finish silently
+    discards the first one's change.
+    """
+    d = vault_dir(cfg)
+    if not d.exists():                      # nothing to protect yet (pre-`init`)
+        yield
+        return
+    path = lock_file(cfg)
+    fh = open(path, "w")
+    try:
+        deadline = time.time() + timeout
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    raise Busy(
+                        f"the vault is busy — another envkeep is writing to it "
+                        f"(waited {timeout:g}s). Retry in a moment; if nothing "
+                        f"else is running, remove {path}.")
+                time.sleep(0.1)
+        yield
+    finally:
+        fh.close()                          # closing releases the flock
+
+
+def mutating(fn):
+    """Run a command with the vault lock held for its whole duration."""
+    @functools.wraps(fn)
+    def wrapper(args):
+        cfg = load_config()
+        if not cfg.get("vault_dir"):        # not set up yet — require_config reports it
+            return fn(args)
+        with vault_lock(cfg):
+            return fn(args)
+    return wrapper
 
 
 # --------------------------------------------------------------------------- #
@@ -341,25 +401,146 @@ def encrypt_vault(cfg: dict, data: dict):
     for r in recips:
         args += ["-r", r]
     vf = vault_file(cfg)
-    tmp = vf.with_suffix(".age.tmp")
+    # a unique temp name: a fixed one is itself a race between two writers
+    fd, tmp_name = tempfile.mkstemp(dir=str(vf.parent), prefix=".vault-", suffix=".age")
+    os.close(fd)
+    tmp = Path(tmp_name)
     args += ["-o", str(tmp)]
-    proc = subprocess.run(args, input=json.dumps(data, indent=2).encode(),
-                          capture_output=True)
-    if proc.returncode != 0:
-        die(f"encryption failed: {proc.stderr.decode().strip()}")
-    tmp.replace(vf)
+    try:
+        proc = subprocess.run(args, input=json.dumps(data, indent=2).encode(),
+                              capture_output=True)
+        if proc.returncode != 0:
+            die(f"encryption failed: {proc.stderr.decode().strip()}")
+        verify_vault_readable(cfg, tmp, len(data.get("secrets", {})))
+        with open(tmp, "rb") as fh:          # durable before it becomes the vault
+            os.fsync(fh.fileno())
+        tmp.replace(vf)
+        dirfd = os.open(str(vf.parent), os.O_RDONLY)
+        try:
+            os.fsync(dirfd)                  # make the rename itself durable
+        finally:
+            os.close(dirfd)
+    finally:
+        tmp.unlink(missing_ok=True)          # no-op once the rename succeeded
+
+
+def verify_vault_readable(cfg: dict, path: Path, expect: int):
+    """Confirm the freshly encrypted vault can still be read back with our own
+    key, before it replaces the good one.
+
+    A recipients.txt that no longer lists you encrypts fine and fails silently —
+    you only discover it on the next read, by which point the readable copy is
+    gone. Checking here turns permanent lockout into a refused write.
+    """
+    try:
+        idf = active_identity(cfg)
+    except Locked:
+        return                               # key locked: nothing to verify with
+    if not idf.exists():
+        return
+    out = subprocess.run(["age", "-d", "-i", str(idf), str(path)], capture_output=True)
+    if out.returncode != 0:
+        die("refusing to write: the new vault cannot be decrypted with your own "
+            f"key ({out.stderr.decode().strip()}). Check recipients.txt — your "
+            "public key must be listed. The existing vault is untouched.")
+    try:
+        got = len(json.loads(out.stdout.decode() or "{}").get("secrets", {}))
+    except json.JSONDecodeError:
+        die("refusing to write: the new vault did not round-trip to valid JSON. "
+            "The existing vault is untouched.")
+    if got != expect:
+        die(f"refusing to write: the new vault holds {got} secret(s), expected "
+            f"{expect}. The existing vault is untouched.")
 
 
 # --------------------------------------------------------------------------- #
 # macOS Keychain helpers (local cache)
 # --------------------------------------------------------------------------- #
 
+def vault_digest(cfg: dict) -> str:
+    """Fingerprint of the encrypted vault as it is on disk right now."""
+    vf = vault_file(cfg)
+    if not vf.exists():
+        return ""
+    return hashlib.sha256(vf.read_bytes()).hexdigest()
+
+
+def cache_fresh(cfg: dict) -> bool:
+    """True when the Keychain cache reflects the vault currently on disk.
+
+    The cache is written from one particular vault. If the file changes behind
+    our back — a `git pull`, a teammate's rotation, an edit from the app — the
+    cached copies are silently out of date, and a plain `get` would keep
+    serving the old value indefinitely. Comparing digests catches that.
+    """
+    try:
+        return CACHE_STAMP.read_text().strip() == vault_digest(cfg)
+    except OSError:
+        return False
+
+
+def cache_stamp_write(cfg: dict):
+    """Record that the cache now matches the vault on disk."""
+    try:
+        CACHE_STAMP.write_text(vault_digest(cfg) + "\n")
+        CACHE_STAMP.chmod(0o600)
+    except OSError:
+        pass
+
+
+def cache_stamp_clear():
+    CACHE_STAMP.unlink(missing_ok=True)
+    CACHE_INDEX.unlink(missing_ok=True)
+
+
+def cache_index_read() -> list:
+    """Names currently held in the Keychain cache.
+
+    The Keychain cannot be enumerated per service, so envkeep tracks what it
+    cached. Without this a secret deleted from the vault would keep answering
+    from a leftover Keychain entry. Names only — the same thing already written
+    to the access log — never values.
+    """
+    try:
+        return [l for l in CACHE_INDEX.read_text().splitlines() if l]
+    except OSError:
+        return []
+
+
+def cache_index_write(names):
+    try:
+        CACHE_INDEX.write_text("\n".join(sorted(set(names))) + "\n")
+        CACHE_INDEX.chmod(0o600)
+    except OSError:
+        pass
+
+
+def cache_index_add(name: str):
+    cache_index_write(cache_index_read() + [name])
+
+
+def cache_index_drop(name: str):
+    cache_index_write([n for n in cache_index_read() if n != name])
+
+
+KC_B64 = "b64:"          # marks a value stored in the encoded form below
+
+
 def kc_set(name: str, value: str):
+    """Cache one value in the Keychain.
+
+    The value goes in on stdin — `security` prompts for it twice when -w is last
+    — instead of as an argv element, where any local process could read it out
+    of `ps`. It is base64'd first because that prompt is line-based: encoding is
+    what keeps multi-line secrets (PEM keys, service-account JSON) and values
+    with edge whitespace byte-identical through the round trip.
+    """
+    blob = KC_B64 + base64.b64encode(value.encode()).decode()
     subprocess.run(
         ["security", "add-generic-password", "-U",
-         "-s", KEYCHAIN_SERVICE, "-a", name, "-w", value,
-         "-j", "Managed by `envkeep` CLI"],
-        capture_output=True,
+         "-s", KEYCHAIN_SERVICE, "-a", name,
+         "-j", "Managed by `envkeep` CLI", "-w"],
+        input=(blob + "\n") * 2, text=True, capture_output=True,
     )
 
 
@@ -371,7 +552,13 @@ def kc_get(name: str) -> str | None:
     )
     if out.returncode != 0:
         return None
-    return out.stdout.rstrip("\n")
+    raw = out.stdout[:-1] if out.stdout.endswith("\n") else out.stdout
+    if raw.startswith(KC_B64):
+        try:
+            return base64.b64decode(raw[len(KC_B64):]).decode()
+        except Exception:
+            return None                # corrupt cache entry — fall back to the vault
+    return raw                         # entry cached by an older envkeep
 
 
 def kc_delete(name: str) -> bool:
@@ -397,11 +584,38 @@ def is_git_repo(cfg: dict) -> bool:
     return git(cfg, "rev-parse", "--is-inside-work-tree").returncode == 0
 
 
-def git_sync_pull(cfg: dict):
-    if cfg.get("auto_git") and is_git_repo(cfg):
-        r = git(cfg, "pull", "--ff-only")
-        if r.returncode != 0:
-            info(f"warning: git pull failed: {r.stderr.strip()}")
+def git_upstream(cfg: dict) -> str | None:
+    """The tracking branch, or None for a vault that is local-only."""
+    r = git(cfg, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def git_sync_pull(cfg: dict, require: bool = True):
+    """Fast-forward the vault before writing to it.
+
+    A failure here has to stop the write. Every mutation rewrites the whole
+    file from what it just decrypted, so continuing on a stale copy silently
+    reverts whatever the pull failed to fetch — a teammate's new secret simply
+    disappears. `vault.age` is an opaque blob, so there is no untangling it
+    from the merge afterwards either.
+    """
+    if not (cfg.get("auto_git") and is_git_repo(cfg)):
+        return
+    if git_upstream(cfg) is None:
+        return                      # no remote to be out of date with
+    r = git(cfg, "pull", "--ff-only")
+    if r.returncode == 0:
+        return
+    detail = (r.stderr.strip() or r.stdout.strip()).splitlines()
+    detail = detail[0] if detail else "unknown error"
+    if not require:
+        info(f"warning: git pull failed: {detail}")
+        return
+    die(f"could not fast-forward the vault: {detail}\n"
+        f"  Nothing was written. Sort the vault repo out first "
+        f"(cd {vault_dir(cfg)} && git status), then retry.\n"
+        f"  vault.age is binary: if the history has diverged, keep one side "
+        f"whole rather than merging.")
 
 
 def git_commit_push(cfg: dict, message: str):
@@ -422,6 +636,7 @@ def git_commit_push(cfg: dict, message: str):
 # Commands
 # --------------------------------------------------------------------------- #
 
+@mutating
 def cmd_init(args):
     need("age")
     need("age-keygen")
@@ -519,6 +734,84 @@ def norm_tag(tag: str) -> str:
     return t
 
 
+# --------------------------------------------------------------------------- #
+# Name lookup — forgiving about how a name is typed
+# --------------------------------------------------------------------------- #
+
+SEP_RE = re.compile(r"[\s/._-]+")        # for matching: every separator is equal
+PATH_SEP_RE = re.compile(r"[\s/]+")      # for folders: only these nest a name
+
+
+def name_parts(name: str) -> list:
+    """Split a name into its components on any separator: space, / . _ or -."""
+    return [p for p in SEP_RE.split((name or "").strip()) if p]
+
+
+def path_parts(name: str) -> list:
+    """Split a name into folder components. Only '/' and spaces nest, so
+    'app/DB_URL' is ['app', 'DB_URL'] — the underscore is part of the name."""
+    return [p for p in PATH_SEP_RE.split((name or "").strip()) if p]
+
+
+def norm_name(name: str) -> str:
+    """Canonical form used to match a name typed differently from how it was
+    stored — case-insensitive, and every separator treated as the same one:
+
+        'zone cloudflare email' == 'zone/cloudflare/email' == 'Zone_Cloudflare-Email'
+    """
+    return " ".join(p.lower() for p in name_parts(name))
+
+
+def match_name(names, wanted: str) -> str | None:
+    """The real key for `wanted`, or None when there is no unambiguous match.
+    The quiet version of resolve_name, for paths that have a fallback."""
+    names = list(names)
+    if wanted in names:
+        return wanted
+    hits = [n for n in names if norm_name(n) == norm_name(wanted)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def resolve_name(names, wanted: str, what: str = "secret") -> str:
+    """Map what the user typed onto a real key.
+
+    Exact match wins; otherwise a unique separator-/case-insensitive match wins.
+    Anything else is an error that names the near-misses, so a failed lookup
+    tells you what to type instead of just failing.
+    """
+    names = list(names)
+    hit = match_name(names, wanted)
+    if hit is not None:
+        return hit
+    target = norm_name(wanted)
+    hits = [n for n in names if norm_name(n) == target]
+    if len(hits) > 1:
+        die(f"'{wanted}' matches {len(hits)} {what}s: "
+            + ", ".join(f'"{h}"' for h in sorted(hits)) + " — use the exact name.")
+    # keep difflib's ranking — the closest guess should be the one read first
+    close = difflib.get_close_matches(target, [norm_name(n) for n in names],
+                                      n=3, cutoff=0.6)
+    by_norm = {}
+    for n in names:
+        by_norm.setdefault(norm_name(n), n)
+    suggest = [by_norm[c] for c in close if c in by_norm]
+    msg = f"no {what} named '{wanted}'."
+    if suggest:
+        msg += " Did you mean: " + ", ".join(f'"{s}"' for s in suggest) + "?"
+    elif what == "secret":
+        msg += " Try `envkeep list`."
+    die(msg)
+
+
+def under_prefix(name: str, prefix: str) -> bool:
+    """True when `name` sits inside the folder `prefix`, whichever separator
+    either of them was written with ('app', 'app/' and 'app ' all match
+    'app/DB_URL'). Matching is per component, so 'app/DB' does not match."""
+    p = [x.lower() for x in path_parts(prefix)]
+    n = [x.lower() for x in path_parts(name)]
+    return bool(p) and len(n) > len(p) and n[:len(p)] == p
+
+
 def set_primary_value(entry, value: str):
     """Return `entry` with its primary value replaced, preserving notes/fields.
     Stays a bare string when there was no metadata."""
@@ -557,49 +850,231 @@ def cmd_sync(args):
         info("Cache is off (decrypt-on-demand mode) — nothing to sync.")
         info("Enable the Keychain cache with:  envkeep config cache keychain")
         return
-    git_sync_pull(cfg)
+    git_sync_pull(cfg, require=False)      # a read-only refresh: stale beats nothing
     data = decrypt_vault(cfg)
+    stale = [n for n in cache_index_read() if n not in data["secrets"]]
+    for name in stale:                     # drop entries the vault no longer has
+        kc_delete(name)
     n = 0
     for name, value in data["secrets"].items():
         kc_set(name, secret_value(value))
         n += 1
-    print(f"✓ Synced {n} secret(s) from the vault into your Keychain.")
+    cache_index_write(data["secrets"].keys())
+    cache_stamp_write(cfg)                 # the cache now matches this vault
+    msg = f"✓ Synced {n} secret(s) from the vault into your Keychain."
+    if stale:
+        msg += f" Purged {len(stale)} stale entr{'y' if len(stale) == 1 else 'ies'}."
+    print(msg)
 
 
 def cmd_get(args):
     cfg = require_config()
     maybe_autolock(cfg)
-    if cache_enabled(cfg):
-        # Keychain first (fast); fall back to the vault and cache.
-        val = kc_get(args.name)
-        if val is None:
-            data = decrypt_vault(cfg)
-            if args.name not in data["secrets"]:
-                die(f"no secret named '{args.name}'. Try `envkeep list`.")
-            val = secret_value(data["secrets"][args.name])
-            kc_set(args.name, val)
-    else:
-        # Decrypt-on-demand: no plaintext is ever persisted to the Keychain.
+    # `get zone cloudflare email` and `get "zone/cloudflare/email"` are the same
+    # request: bare words are joined, then matched against the real key.
+    name = " ".join(args.name)
+    field = getattr(args, "field", None)
+    val = None
+    # The cache is only trustworthy while it still reflects the vault on disk:
+    # a pull, the app or a teammate can change the file underneath it, and a
+    # cached read would otherwise keep serving the old value forever. Fields
+    # are not cached, so --field always goes to the vault.
+    usable_cache = cache_enabled(cfg) and cache_fresh(cfg) and not field
+    if usable_cache:
+        exact = match_name(cache_index_read(), name)
+        if exact is not None:
+            val = kc_get(exact)
+            if val is not None:
+                name = exact
+    if val is None:
         data = decrypt_vault(cfg)
-        if args.name not in data["secrets"]:
-            die(f"no secret named '{args.name}'. Try `envkeep list`.")
-        val = secret_value(data["secrets"][args.name])
-    log_access(cfg, "get", args.name)
+        name = resolve_name(data["secrets"], name)
+        entry = data["secrets"][name]
+        if field:
+            fields = secret_fields(entry)
+            key = resolve_name(fields, field, what="field")
+            val = fields[key]
+        else:
+            val = secret_value(entry)
+            if usable_cache:
+                kc_set(name, val)
+                cache_index_add(name)
+    log_access(cfg, "get", name if not field else f"{name}#{field}")
     # raw value to stdout, no trailing decoration → safe for $(...) capture
     sys.stdout.write(val)
     if sys.stdout.isatty():
         sys.stdout.write("\n")
 
 
+def value_shape(val: str) -> str:
+    """Describe a value without disclosing it: length, character class and a
+    short digest. Enough to tell 'wrong string pasted' from 'right string,
+    rejected upstream' — and enough to compare two entries without printing
+    either one."""
+    if val == "":
+        return "empty"
+    bits = [f"{len(val)} chars"]
+    if re.fullmatch(r"[0-9a-f]+", val):
+        bits.append("lowercase hex")
+    elif re.fullmatch(r"[A-Za-z0-9_-]+", val):
+        bits.append("url-safe base64")
+    elif "\n" in val:
+        bits.append(f"{len(val.splitlines())} lines")
+    if val != val.strip():
+        bits.append("⚠ leading/trailing whitespace")
+    bits.append("sha256:" + hashlib.sha256(val.encode()).hexdigest()[:8])
+    return ", ".join(bits)
+
+
+def cmd_doctor(args):
+    """Check every part of the setup that can silently break, in one pass."""
+    ok, warn, bad = [], [], []
+
+    def check(cond, good, problem, fatal=True):
+        (ok if cond else (bad if fatal else warn)).append(good if cond else problem)
+
+    for tool in ("age", "openssl", "git"):
+        check(shutil.which(tool) is not None, f"{tool} found",
+              f"{tool} is not on PATH", fatal=(tool != "git"))
+
+    cfg = load_config()
+    check(bool(cfg.get("vault_dir")), "config present",
+          "no config — run `envkeep init`")
+    if not cfg.get("vault_dir"):
+        report_doctor(ok, warn, bad)
+        return
+
+    vd, vf = vault_dir(cfg), vault_file(cfg)
+    check(vd.exists(), f"vault dir {vd}", f"vault dir missing: {vd}")
+    check(vf.exists(), "vault.age present", f"no vault.age in {vd}")
+
+    idf = ENC_IDENTITY if key_protected(cfg) else IDENTITY_FILE
+    check(idf.exists(), f"identity {idf.name}", f"identity missing: {idf}")
+    if idf.exists():
+        mode = idf.stat().st_mode & 0o777
+        check(mode == 0o600, "identity permissions are 0600",
+              f"identity is mode {mode:o}, expected 600 — run: chmod 600 {idf}",
+              fatal=False)
+
+    try:
+        pub = age_pubkey()
+        recips = read_recipients(cfg)
+        check(bool(recips), f"{len(recips)} recipient(s)", "recipients.txt is empty")
+        check(pub in recips, "your key is a recipient",
+              "YOUR KEY IS NOT A RECIPIENT — the next write would lock you out")
+    except Locked:
+        warn.append("key is passphrase-locked — run `envkeep unlock` for a full check")
+        report_doctor(ok, warn, bad)
+        return
+    except SystemExit:
+        bad.append("could not read your public key from the identity file")
+
+    try:
+        data = decrypt_vault(cfg)
+        check(True, f"vault decrypts ({len(data['secrets'])} secrets)", "")
+        dupes = {}
+        for n in data["secrets"]:
+            dupes.setdefault(norm_name(n), []).append(n)
+        clashes = [v for v in dupes.values() if len(v) > 1]
+        check(not clashes, "all names resolve unambiguously",
+              "names that differ only by case/separator: "
+              + "; ".join(", ".join(c) for c in clashes), fatal=False)
+    except Locked:
+        warn.append("key is locked — skipped the decrypt check")
+    except SystemExit:
+        bad.append("vault does NOT decrypt with your key")
+
+    if cache_enabled(cfg):
+        check(cache_fresh(cfg), "Keychain cache matches the vault",
+              "Keychain cache is stale (reads fall back to the vault) — "
+              "run `envkeep sync`", fatal=False)
+    else:
+        ok.append("cache off (decrypt-on-demand)")
+
+    if is_git_repo(cfg):
+        up = git_upstream(cfg)
+        if up is None:
+            ok.append("vault git repo (local only, no remote)")
+        else:
+            r = git(cfg, "rev-list", "--left-right", "--count", "@{u}...HEAD")
+            behind, ahead = (r.stdout.split() + ["?", "?"])[:2] if r.returncode == 0 \
+                else ("?", "?")
+            check(behind == "0", f"in sync with {up}",
+                  f"{behind} commit(s) behind {up} — writes will refuse until you "
+                  "pull", fatal=False)
+            if ahead not in ("0", "?"):
+                warn.append(f"{ahead} commit(s) not pushed to {up}")
+        st = git(cfg, "status", "--porcelain")
+        check(not st.stdout.strip(), "vault repo is clean",
+              "vault repo has uncommitted changes", fatal=False)
+    else:
+        ok.append("vault dir is not a git repo (no sync)")
+
+    try:
+        ACCESS_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(ACCESS_LOG, "a"):
+            pass
+        ok.append("access log writable")
+    except OSError as e:
+        warn.append(f"access log not writable: {e}")
+
+    report_doctor(ok, warn, bad)
+
+
+def report_doctor(ok, warn, bad):
+    for line in ok:
+        if line:
+            print(f"  ✓ {line}")
+    for line in warn:
+        print(f"  ! {line}")
+    for line in bad:
+        print(f"  ✗ {line}")
+    if bad:
+        print(f"\n{len(bad)} problem(s) need fixing.")
+        sys.exit(1)
+    print("\nAll good." if not warn else f"\nUsable, with {len(warn)} warning(s).")
+
+
+def cmd_show(args):
+    """Describe an entry without printing any secret material.
+
+    `get` answers "what is the value"; this answers "what is actually in here"
+    — including whether the thing you want lives in a field rather than the
+    value, which nothing else surfaces.
+    """
+    cfg = require_config()
+    maybe_autolock(cfg)
+    data = decrypt_vault(cfg)
+    name = resolve_name(data["secrets"], " ".join(args.name))
+    entry = data["secrets"][name]
+    fields, tags, note = secret_fields(entry), secret_tags(entry), secret_notes(entry)
+    log_access(cfg, "show", name)
+    print(name)
+    print(f"  value   {value_shape(secret_value(entry))}")
+    if fields:
+        width = max(len(k) for k in fields)
+        for k in sorted(fields):
+            print(f"  field   {k.ljust(width)}  {value_shape(fields[k])}")
+    else:
+        print("  field   (none)")
+    print(f"  tags    {', '.join(tags) if tags else '(none)'}")
+    print(f"  note    {note if note else '(none)'}")
+    sys.stdout.flush()                     # keep the hint below the report
+    info(f'\nRead one with:  envkeep get "{name}"'
+         + (f' --field "{sorted(fields)[0]}"' if fields else ""))
+
+
 def cmd_lock(args):
     """Purge cached secrets and re-lock the passphrase-protected key."""
     cfg = require_config()
-    n = 0
+    n = sum(1 for name in cache_index_read() if kc_delete(name))
     try:
         data = decrypt_vault(cfg)
-        n = sum(1 for name in data["secrets"] if kc_delete(name))
+        n += sum(1 for name in data["secrets"]
+                 if name not in cache_index_read() and kc_delete(name))
     except Locked:
-        pass
+        pass                      # locked key: the index is all we can go on
+    cache_stamp_clear()
     if key_protected(cfg):
         clear_session()
     log_access(cfg, "lock", f"{n} cached")
@@ -734,8 +1209,7 @@ def cmd_list(args):
     names = sorted(data["secrets"])
     prefix = getattr(args, "prefix", None)
     if prefix:
-        pfx = prefix.strip("/") + "/"
-        names = [n for n in names if n.startswith(pfx)]
+        names = [n for n in names if under_prefix(n, prefix)]
     # --tag may be repeated and/or comma-separated; a secret must carry ALL of
     # the requested tags to match (narrowing filter).
     want = {norm_tag(t) for raw in (getattr(args, "tag", None) or [])
@@ -754,7 +1228,14 @@ def cmd_folders(args):
     """List the distinct folders/projects (the prefix before a secret's name)."""
     cfg = require_config()
     data = decrypt_vault(cfg)
-    folders = sorted({n.rsplit("/", 1)[0] for n in data["secrets"] if "/" in n})
+    # a folder is everything before a name's last component, whatever separator
+    # it was written with — 'app/DB_URL' and 'zone cloudflare email' both count
+    folders = set()
+    for n in data["secrets"]:
+        m = re.match(r"^(.*\S)[\s/]+[^\s/]+$", n)
+        if m:
+            folders.add(m.group(1))
+    folders = sorted(folders)
     if not folders:
         info("(no folders yet — secrets are added as 'project/NAME')")
         return
@@ -771,13 +1252,12 @@ def cmd_env(args):
     """
     cfg = require_config()
     data = decrypt_vault(cfg)
-    pfx = args.prefix.strip("/") + "/"
-    items = [(n[len(pfx):], secret_value(v)) for n, v in sorted(data["secrets"].items())
-             if n.startswith(pfx)]
+    pfx = path_parts(args.prefix)
+    items = [("_".join(path_parts(n)[len(pfx):]), secret_value(v))
+             for n, v in sorted(data["secrets"].items()) if under_prefix(n, args.prefix)]
     if not items:
         die(f"no secrets under '{args.prefix}'. Try `envkeep folders`.")
     for key, val in items:
-        key = key.replace("/", "_")          # nested path → flat env var name
         if args.dotenv:
             print(f"{key}={val}")
         else:
@@ -804,6 +1284,7 @@ def parse_env(text: str) -> dict:
     return out
 
 
+@mutating
 def cmd_import(args):
     """Scan a directory for .env files and import them into a project folder.
 
@@ -857,55 +1338,81 @@ def cmd_import(args):
         return
 
     n = 0
+    was_fresh = cache_fresh(cfg)
+    added = []
     for k, (v, _src) in found.items():
         full = f"{project}/{k}"
         if full in existing and not args.overwrite:
             continue
         data["secrets"][full] = set_primary_value(data["secrets"].get(full), v)
-        if cache_enabled(cfg):
+        if cache_enabled(cfg) and was_fresh:
             kc_set(full, v)
+            added.append(full)
         n += 1
     if n:
         encrypt_vault(cfg, data)
+        if added:
+            cache_index_write(cache_index_read() + added)
+            cache_stamp_write(cfg)
         git_commit_push(cfg, f"import {n} secret(s) into {project}")
         log_access(cfg, "import", f"{project} ({n})")
     print(f"\n✓ Imported {n} secret(s) into '{project}'.")
 
 
+@mutating
 def cmd_set(args):
     cfg = require_config()
     git_sync_pull(cfg)
+    data = decrypt_vault(cfg)
+    # Update the existing secret when the name only differs in separators/case,
+    # rather than quietly creating a near-duplicate alongside it.
+    name = args.name
+    if name not in data["secrets"]:
+        twins = [n for n in data["secrets"] if norm_name(n) == norm_name(name)]
+        if len(twins) == 1:
+            name = twins[0]
+            info(f'(updating the existing secret "{name}")')
     value = args.value
     if value is None:
-        value = getpass.getpass(f"Value for {args.name}: ")
+        value = getpass.getpass(f"Value for {name}: ")
     if value == "":
         die("empty value — aborting.")
-    data = decrypt_vault(cfg)
-    existed = args.name in data["secrets"]
+    if value != value.strip():
+        info("warning: the value has leading/trailing whitespace — stored as-is. "
+             "Re-run with the trimmed value if that was a copy/paste artefact.")
+    existed = name in data["secrets"]
+    was_fresh = cache_fresh(cfg)          # before the write moves the digest
     # preserve any notes/fields already attached to this secret
-    data["secrets"][args.name] = set_primary_value(data["secrets"].get(args.name), value)
+    data["secrets"][name] = set_primary_value(data["secrets"].get(name), value)
     encrypt_vault(cfg, data)
-    if cache_enabled(cfg):
-        kc_set(args.name, value)
-    git_commit_push(cfg, f"{'update' if existed else 'add'} {args.name}")
-    log_access(cfg, "update" if existed else "add", args.name)
-    print(f"✓ {'Updated' if existed else 'Added'} {args.name}")
+    if cache_enabled(cfg) and was_fresh:
+        kc_set(name, value)
+        cache_index_add(name)
+        cache_stamp_write(cfg)            # cache still matches the new vault
+    git_commit_push(cfg, f"{'update' if existed else 'add'} {name}")
+    log_access(cfg, "update" if existed else "add", name)
+    print(f"✓ {'Updated' if existed else 'Added'} {name}")
 
 
+@mutating
 def cmd_rm(args):
     cfg = require_config()
     git_sync_pull(cfg)
     data = decrypt_vault(cfg)
-    if args.name not in data["secrets"]:
-        die(f"no secret named '{args.name}'.")
-    del data["secrets"][args.name]
+    name = resolve_name(data["secrets"], " ".join(args.name))
+    was_fresh = cache_fresh(cfg)
+    del data["secrets"][name]
     encrypt_vault(cfg, data)
-    kc_delete(args.name)
-    git_commit_push(cfg, f"remove {args.name}")
-    log_access(cfg, "remove", args.name)
-    print(f"✓ Removed {args.name}")
+    kc_delete(name)
+    cache_index_drop(name)
+    if cache_enabled(cfg) and was_fresh:
+        cache_stamp_write(cfg)
+    git_commit_push(cfg, f"remove {name}")
+    log_access(cfg, "remove", name)
+    print(f"✓ Removed {name}")
 
 
+@mutating
 def cmd_note(args):
     """Show, set, or clear a secret's note (freeform metadata, never exported)."""
     cfg = require_config()
@@ -913,20 +1420,25 @@ def cmd_note(args):
     if writing:
         git_sync_pull(cfg)
     data = decrypt_vault(cfg)
-    if args.name not in data["secrets"]:
-        die(f"no secret named '{args.name}'. Try `envkeep list`.")
-    entry = data["secrets"][args.name]
+    name = resolve_name(data["secrets"], args.name)
+    entry = data["secrets"][name]
     if not writing:
         cur = secret_notes(entry)
         print(cur if cur else "(no note)")
+        fields = secret_fields(entry)
+        if fields and not cur:
+            # a bare "(no note)" hides the fact that metadata lives elsewhere
+            sys.stdout.flush()                     # keep the two lines in order
+            info("(this secret has extra fields: " + ", ".join(sorted(fields)) + ")")
         return
-    data["secrets"][args.name] = with_meta(entry, notes="" if args.clear else args.text)
+    data["secrets"][name] = with_meta(entry, notes="" if args.clear else args.text)
     encrypt_vault(cfg, data)
-    git_commit_push(cfg, f"{'clear note on' if args.clear else 'note on'} {args.name}")
-    log_access(cfg, "note", args.name)
-    print(f"✓ {'Cleared' if args.clear else 'Set'} note on {args.name}")
+    git_commit_push(cfg, f"{'clear note on' if args.clear else 'note on'} {name}")
+    log_access(cfg, "note", name)
+    print(f"✓ {'Cleared' if args.clear else 'Set'} note on {name}")
 
 
+@mutating
 def cmd_field(args):
     """Add, read, list, or remove a secret's extra fields (e.g. USERNAME, URL).
 
@@ -944,9 +1456,8 @@ def cmd_field(args):
     if mutate:
         git_sync_pull(cfg)
     data = decrypt_vault(cfg)
-    if args.name not in data["secrets"]:
-        die(f"no secret named '{args.name}'. Try `envkeep list`.")
-    entry = data["secrets"][args.name]
+    name = resolve_name(data["secrets"], args.name)
+    entry = data["secrets"][name]
     fields = secret_fields(entry)
 
     if spec is None:                              # list field names
@@ -965,27 +1476,24 @@ def cmd_field(args):
         fields[key] = val
         action = f"set field {key}"
     elif args.rm:                                 # remove
-        key = spec.strip()
-        if key not in fields:
-            die(f"no field '{key}' on {args.name}.")
+        key = resolve_name(fields, spec.strip(), what="field")
         del fields[key]
         action = f"remove field {key}"
     else:                                         # read one field's value
-        key = spec.strip()
-        if key not in fields:
-            die(f"no field '{key}' on {args.name}. Try `envkeep field {args.name}`.")
+        key = resolve_name(fields, spec.strip(), what="field")
         sys.stdout.write(fields[key])
         if sys.stdout.isatty():
             sys.stdout.write("\n")
         return
 
-    data["secrets"][args.name] = with_meta(entry, fields=fields)
+    data["secrets"][name] = with_meta(entry, fields=fields)
     encrypt_vault(cfg, data)
-    git_commit_push(cfg, f"{action} on {args.name}")
-    log_access(cfg, "field", args.name)
-    print(f"✓ {action[0].upper() + action[1:]} on {args.name}")
+    git_commit_push(cfg, f"{action} on {name}")
+    log_access(cfg, "field", name)
+    print(f"✓ {action[0].upper() + action[1:]} on {name}")
 
 
+@mutating
 def cmd_tag(args):
     """Show, add, or remove a secret's tags (labels used to group & filter).
 
@@ -1005,9 +1513,8 @@ def cmd_tag(args):
     if writing:
         git_sync_pull(cfg)
     data = decrypt_vault(cfg)
-    if args.name not in data["secrets"]:
-        die(f"no secret named '{args.name}'. Try `envkeep list`.")
-    entry = data["secrets"][args.name]
+    name = resolve_name(data["secrets"], args.name)
+    entry = data["secrets"][name]
     tags = set(secret_tags(entry))
 
     if not writing:                               # list current tags
@@ -1024,10 +1531,10 @@ def cmd_tag(args):
     if new == tags:
         info("(no change)")
         return
-    data["secrets"][args.name] = with_meta(entry, tags=sorted(new))
+    data["secrets"][name] = with_meta(entry, tags=sorted(new))
     encrypt_vault(cfg, data)
-    git_commit_push(cfg, f"tag {args.name}")
-    log_access(cfg, "tag", args.name)
+    git_commit_push(cfg, f"tag {name}")
+    log_access(cfg, "tag", name)
     added = sorted(new - tags)
     removed = sorted(tags - new)
     bits = []
@@ -1035,7 +1542,7 @@ def cmd_tag(args):
         bits.append("+" + ", +".join(added))
     if removed:
         bits.append("-" + ", -".join(removed))
-    print(f"✓ Tags on {args.name}: {'; '.join(bits)}")
+    print(f"✓ Tags on {name}: {'; '.join(bits)}")
 
 
 def cmd_tags(args):
@@ -1063,6 +1570,7 @@ def cmd_members(args):
     print(rf.read_text().rstrip())
 
 
+@mutating
 def cmd_add_member(args):
     cfg = require_config()
     git_sync_pull(cfg)
@@ -1085,6 +1593,7 @@ def cmd_pubkey(args):
     print(age_pubkey())
 
 
+@mutating
 def cmd_remove_member(args):
     """Revoke a member by alias or public key, then re-encrypt for the rest."""
     cfg = require_config()
@@ -1119,6 +1628,7 @@ def cmd_remove_member(args):
     print("  ⚠ Rotate any secrets they knew — they may keep an old plaintext copy.")
 
 
+@mutating
 def cmd_rotate_identity(args):
     """Generate a fresh vault key, update recipients, and re-encrypt the vault."""
     cfg = require_config()
@@ -1183,10 +1693,12 @@ def cmd_rotate_identity(args):
 
 def cmd_gui(args):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
 
     cfg = require_config()
     token = _stdlib_secrets.token_urlsafe(24)
     host, port = "127.0.0.1", args.port
+    bound = {"port": port}          # --port 0 picks a real one; filled in below
     # session state for the 2FA unlock gate (per server process)
     state = {"totp_unlocked_until": 0.0, "pending_totp": None}
 
@@ -1194,8 +1706,24 @@ def cmd_gui(args):
         return bool(cfg.get("totp")) and time.time() > state["totp_unlocked_until"]
 
     def authed(handler) -> bool:
-        return handler.headers.get("X-Auth") == token or \
-            f"token={token}" in (handler.path.split("?", 1)[-1])
+        supplied = handler.headers.get("X-Auth") or ""
+        if not supplied:
+            q = parse_qs(urlparse(handler.path).query)
+            supplied = (q.get("token") or [""])[0]
+        return _stdlib_secrets.compare_digest(supplied, token)
+
+    def host_ok(handler) -> bool:
+        """Reject a Host we did not bind.
+
+        The browser decides same-origin from the name in the URL, not the IP it
+        resolved to. A site can point its own hostname at 127.0.0.1, so without
+        this check its JavaScript could talk to this server as a same-origin
+        peer and read the responses — the whole vault, from any page the user
+        happens to have open. Only names we actually serve are accepted.
+        """
+        p = bound["port"]
+        h = (handler.headers.get("Host") or "").strip()
+        return h in {f"127.0.0.1:{p}", f"localhost:{p}", f"[::1]:{p}"}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *a):  # silence
@@ -1206,12 +1734,27 @@ def cmd_gui(args):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
+            # never let a secret-bearing response sit in a cache or be framed
+            self.send_header("Cache-Control", "no-store, max-age=0")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(data)
 
         def do_GET(self):
+            if not host_ok(self):
+                self._send(421, json.dumps({"error": "bad host"}))
+                return
             path = self.path.split("?", 1)[0]
+            # The page carries the token, so it is itself privileged: handing it
+            # to any local process that asks would give away every secret.
             if path == "/":
+                if not authed(self):
+                    self._send(403, "envkeep: open the link printed by "
+                               "`envkeep gui` — it carries the session token.",
+                               "text/plain")
+                    return
                 self._send(200, INDEX_HTML.replace("__TOKEN__", token),
                            "text/html")
                 return
@@ -1280,6 +1823,17 @@ def cmd_gui(args):
                 self._send(401, json.dumps({"error": "key_locked"}))
 
         def do_POST(self):
+            if not host_ok(self):
+                self._send(421, json.dumps({"error": "bad host"}))
+                return
+            # every POST mutates something — serialise against the CLI
+            try:
+                with vault_lock(cfg):
+                    self._post()
+            except Busy as e:
+                self._send(409, json.dumps({"error": str(e)}))
+
+        def _post(self):
             if not authed(self):
                 self._send(403, json.dumps({"error": "forbidden"}))
                 return
@@ -1301,9 +1855,12 @@ def cmd_gui(args):
                     if notes is not None or fields is not None or tags is not None:
                         entry = with_meta(entry, notes=notes, fields=fields, tags=tags)
                     data["secrets"][name] = entry
+                    was_fresh = cache_fresh(cfg)
                     encrypt_vault(cfg, data)
-                    if cache_enabled(cfg):
+                    if cache_enabled(cfg) and was_fresh:
                         kc_set(name, value)
+                        cache_index_add(name)
+                        cache_stamp_write(cfg)
                     git_commit_push(cfg, f"set {name} (gui)")
                     log_access(cfg, "update" if existed else "add", name, "gui")
                     self._send(200, json.dumps({"ok": True}))
@@ -1313,19 +1870,25 @@ def cmd_gui(args):
                     git_sync_pull(cfg)
                     data = decrypt_vault(cfg)
                     data["secrets"].pop(name, None)
+                    was_fresh = cache_fresh(cfg)
                     encrypt_vault(cfg, data)
                     kc_delete(name)
+                    cache_index_drop(name)
+                    if cache_enabled(cfg) and was_fresh:
+                        cache_stamp_write(cfg)
                     git_commit_push(cfg, f"delete {name} (gui)")
                     log_access(cfg, "remove", name, "gui")
                     self._send(200, json.dumps({"ok": True}))
                     return
                 if path == "/api/lock":
-                    n = 0
+                    n = sum(1 for nm in cache_index_read() if kc_delete(nm))
                     try:
                         data = decrypt_vault(cfg)
-                        n = sum(1 for nm in data["secrets"] if kc_delete(nm))
+                        n += sum(1 for nm in data["secrets"]
+                                 if nm not in cache_index_read() and kc_delete(nm))
                     except Locked:
                         pass
+                    cache_stamp_clear()
                     clear_session()                      # re-lock the passphrase key
                     state["totp_unlocked_until"] = 0.0    # re-require a 2FA code
                     log_access(cfg, "lock", f"{n} cached", "gui")
@@ -1498,6 +2061,7 @@ def cmd_gui(args):
 
     server = ThreadingHTTPServer((host, port), Handler)
     actual_port = server.server_address[1]      # honors --port 0 (ephemeral)
+    bound["port"] = actual_port                 # Host check must match what we bound
     url = f"http://{host}:{actual_port}/?token={token}"
     print(f"✓ Secrets GUI running at:\n  {url}\n(Press Ctrl-C to stop.)",
           flush=True)
@@ -1736,6 +2300,7 @@ INDEX_HTML = r"""<!doctype html>
   .dialog textarea{resize:vertical;min-height:74px;line-height:1.5}
   .dialog input:disabled{color:var(--muted);background:#f3f3f2;cursor:not-allowed;
        box-shadow:none;border-color:var(--line)}
+  .dialog .hint.warn{color:var(--warn,#b45309);font-weight:600;}
   .dialog .hint{font-size:11.5px;color:var(--muted-2);margin:6px 2px 0;
        font-family:var(--sans)}
   .dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:20px}
@@ -1977,6 +2542,7 @@ INDEX_HTML = r"""<!doctype html>
     <input id="m_name" placeholder="OPENAI_API_KEY" autocomplete="off">
     <label>Value</label>
     <textarea id="m_value" placeholder="sk-..." autocomplete="off" spellcheck="false"></textarea>
+    <div class="hint" id="m_value_shape"></div>
     <label>Notes <span class="muted">(optional — never injected into env)</span></label>
     <textarea id="m_notes" placeholder="rotate quarterly; owned by #payments"
       autocomplete="off" spellcheck="false" style="min-height:54px"></textarea>
@@ -2326,7 +2892,7 @@ async function openModal(edit){
     $('#modal').hidden=false;
     try{const j=await apiReveal(editing);fV.value=j.value;
       fNo.value=j.notes||'';fFi.value=fieldsToText(j.fields);
-      fT.value=(j.tags||[]).join(' ');}catch(e){}
+      fT.value=(j.tags||[]).join(' ');valueShape();}catch(e){}
     setTimeout(()=>fV.focus(),30);
   } else {
     $('#modalTitle').textContent='New secret';
@@ -2341,6 +2907,7 @@ function parseFields(text){const o={};(text||'').split('\n').forEach(line=>{
   line=line.trim();if(!line)return;const i=line.indexOf('=');if(i<0)return;
   const k=line.slice(0,i).trim();if(k)o[k]=line.slice(i+1);});return o;}
 function closeModal(){$('#modal').hidden=true;editing=null;
+  $('#m_value_shape').textContent='';
   $('#m_folder').disabled=false;$('#m_name').disabled=false;}
 async function saveModal(){
   const f=$('#m_folder').value.trim().replace(/^\/+|\/+$/g,'');
@@ -2602,6 +3169,24 @@ $('#modal').addEventListener('click',e=>{if(e.target.id==='modal')closeModal();}
 $('#confirm').addEventListener('click',e=>{if(e.target.id==='confirm')closeConfirm();});
 $('#palette').addEventListener('click',e=>{if(e.target.id==='palette')closePalette();});
 $('#m_value').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey))saveModal();});
+
+// A pasted credential is stored byte for byte. Showing its length and flagging
+// edge whitespace makes "I copied the wrong string off the page" visible now,
+// rather than as an unexplained 401 from the provider days later.
+function valueShape(){
+  const el=$('#m_value'),out=$('#m_value_shape'),v=el.value;
+  if(v===''){out.textContent='';out.classList.remove('warn');return;}
+  const bits=[v.length+' chars'];
+  if(/^[0-9a-f]+$/.test(v))bits.push('lowercase hex');
+  else if(/^[A-Za-z0-9_-]+$/.test(v))bits.push('url-safe base64');
+  else if(v.includes('\n'))bits.push(v.split('\n').length+' lines');
+  const edged=v!==v.trim();
+  if(edged)bits.push('⚠ leading/trailing whitespace — stored as-is');
+  out.textContent=bits.join(' · ');
+  out.classList.toggle('warn',edged);
+}
+$('#m_value').addEventListener('input',valueShape);
+$('#m_value').addEventListener('paste',()=>setTimeout(valueShape,0));
 $('#pq').addEventListener('input',e=>{palIdx=0;renderPalette(e.target.value);});
 $('#pq').addEventListener('keydown',e=>{
   if(e.key==='ArrowDown'){e.preventDefault();palIdx=Math.min(PALF.length-1,palIdx+1);highlight();}
@@ -2657,9 +3242,26 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("sync", help="decrypt the vault into your Keychain (cache mode)")
     s.set_defaults(func=cmd_sync)
 
-    s = sub.add_parser("get", help="print one secret's value")
-    s.add_argument("name")
+    s = sub.add_parser(
+        "get", help="print one secret's value",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog='quote the name or just type it as words — these are all the same:\n'
+               '  envkeep get "zone cloudflare email"\n'
+               '  envkeep get zone/cloudflare/email\n'
+               '  envkeep get zone cloudflare email\n')
+    s.add_argument("name", nargs="+", metavar="NAME",
+                   help="secret name; case and separators (/ . _ - space) are ignored")
+    s.add_argument("--field", metavar="KEY",
+                   help="print this extra field instead of the value "
+                        "(see `envkeep show NAME`)")
     s.set_defaults(func=cmd_get)
+
+    s = sub.add_parser("show", help="describe a secret without printing its value")
+    s.add_argument("name", nargs="+", metavar="NAME")
+    s.set_defaults(func=cmd_show)
+
+    s = sub.add_parser("doctor", help="check the setup for anything broken")
+    s.set_defaults(func=cmd_doctor)
 
     s = sub.add_parser("lock", help="purge decrypted secrets / re-lock the key")
     s.set_defaults(func=cmd_lock)
@@ -2710,7 +3312,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_set)
 
     s = sub.add_parser("rm", help="remove a secret")
-    s.add_argument("name")
+    s.add_argument("name", nargs="+", metavar="NAME",
+                   help="secret name; case and separators (/ . _ - space) are ignored")
     s.set_defaults(func=cmd_rm)
 
     s = sub.add_parser("note", help="show/set/clear a secret's note (metadata)")
@@ -2769,6 +3372,8 @@ def main():
         args.func(args)
     except Locked:
         die("vault key is locked. Run `envkeep unlock` (or unlock in the app).")
+    except Busy as e:
+        die(str(e))
 
 
 if __name__ == "__main__":
