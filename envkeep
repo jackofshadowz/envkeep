@@ -626,6 +626,8 @@ def git_commit_push(cfg: dict, message: str):
     if r.returncode != 0 and "nothing to commit" not in (r.stdout + r.stderr):
         info(f"warning: git commit failed: {r.stderr.strip()}")
         return
+    if git_upstream(cfg) is None:
+        return              # local-only vault history: committed, nothing to push
     push = git(cfg, "push")
     if push.returncode != 0:
         info(f"warning: git push failed (changes committed locally): "
