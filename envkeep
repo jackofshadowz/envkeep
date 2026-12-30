@@ -902,7 +902,11 @@ def git_commit_push(cfg: dict, message: str):
 # that is not what it claims to be stops the backup instead of leaving it.
 # Each run writes a new timestamped snapshot; nothing is overwritten.
 #
-# The bucket's secret access key lives in the Keychain, never in config.json.
+# Two ways to reach the bucket:
+#   s3        signed requests with an R2 access key; its secret lives in the
+#             Keychain, never in config.json
+#   wrangler  Cloudflare's own CLI, using the login it already has — no key
+#             for envkeep to hold at all
 
 BACKUP_KC_SERVICE = KEYCHAIN_SERVICE + "-backup"
 _AGE_HEADERS = (b"age-encryption.org/v1", b"-----BEGIN AGE ENCRYPTED FILE-----")
@@ -936,14 +940,91 @@ def sigv4(method: str, host: str, path: str, query: str, headers: dict,
             f"SignedHeaders={signed}, Signature={sig}")
 
 
+def _backup_ready(b: dict) -> bool:
+    if b.get("transport") == "wrangler":
+        return bool(b.get("bucket"))
+    return bool(b.get("endpoint") and b.get("bucket") and b.get("key_id"))
+
+
 def backup_settings(cfg: dict) -> dict:
     b = cfg.get("backup") or {}
-    if not (b.get("endpoint") and b.get("bucket") and b.get("key_id")):
+    if not _backup_ready(b):
         raise ValueError("offsite backup is not set up — run `envkeep backup setup`")
     return b
 
 
-def backup_secret(b: dict) -> str:
+def find_wrangler() -> dict:
+    """How to run wrangler from anywhere, including the Mac app's bare PATH:
+    the absolute command, plus the folder `node` lives in."""
+    exe = shutil.which("wrangler")
+    if exe:
+        return {"cmd": [exe], "path": os.path.dirname(exe)}
+    npx = shutil.which("npx")
+    if npx:
+        probe = subprocess.run([npx, "--no-install", "wrangler", "--version"],
+                               capture_output=True, text=True, cwd=tempfile.gettempdir())
+        if probe.returncode == 0:
+            return {"cmd": [npx, "--no-install", "wrangler"], "path": os.path.dirname(npx)}
+    raise ValueError("wrangler was not found. Install it with `npm install -g wrangler` "
+                     "and sign in with `wrangler login`.")
+
+
+def _wrangler(b: dict, *args: str) -> subprocess.CompletedProcess:
+    w = b.get("wrangler") or {}
+    env = dict(os.environ)
+    env["PATH"] = (w.get("path", "") + os.pathsep + env.get("PATH", "")).strip(os.pathsep)
+    try:
+        return subprocess.run([*w.get("cmd", ["wrangler"]), *args], capture_output=True,
+                              text=True, env=env, cwd=tempfile.gettempdir(), timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise ValueError(f"could not run wrangler: {e}")
+
+
+def _wrangler_why(r: subprocess.CompletedProcess) -> str:
+    text = re.sub(r"\x1b\[[0-9;]*m", "", (r.stderr or "") + (r.stdout or ""))
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    hit = [ln for ln in lines if "ERROR" in ln or "error" in ln.lower()]
+    return (hit or lines or ["no output"])[0][:240]
+
+
+def _put(b: dict, secret, key: str, data: bytes):
+    if b.get("transport") != "wrangler":
+        _s3(b, secret, "PUT", key, body=data)
+        return
+    fd, tmp = tempfile.mkstemp(prefix="envkeep-up-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        r = _wrangler(b, "r2", "object", "put", f"{b['bucket']}/{key}",
+                      "--file", tmp, "--remote")
+        if r.returncode != 0:
+            raise ValueError(f"wrangler could not upload {key}: {_wrangler_why(r)}")
+    finally:
+        os.unlink(tmp)
+
+
+def _get(b: dict, secret, key: str, missing_ok: bool = False):
+    if b.get("transport") != "wrangler":
+        return _s3(b, secret, "GET", key)
+    d = tempfile.mkdtemp(prefix="envkeep-down-")
+    try:
+        out = os.path.join(d, "object")
+        r = _wrangler(b, "r2", "object", "get", f"{b['bucket']}/{key}",
+                      "--file", out, "--remote")
+        if r.returncode != 0 or not os.path.exists(out):
+            why = _wrangler_why(r)
+            if missing_ok and re.search(r"not exist|not found|NoSuchKey|10007", why, re.I):
+                return None
+            raise ValueError(f"wrangler could not download {key}: {why}")
+        with open(out, "rb") as fh:
+            return fh.read()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def backup_secret(b: dict):
+    if b.get("transport") == "wrangler":
+        return None                           # wrangler holds its own login
     secret = os.environ.get("ENVKEEP_BACKUP_SECRET") or kc_get(b["key_id"], BACKUP_KC_SERVICE)
     if not secret:
         raise ValueError("the bucket's secret access key is not in the Keychain — "
@@ -1005,8 +1086,29 @@ def _require_age(path: Path, what: str) -> bytes:
 
 def backup_configure(cfg: dict, *, account: str = "", bucket: str, key_id: str,
                      secret: str | None, prefix: str = "envkeep/", endpoint: str = "",
-                     with_key: bool = False):
+                     with_key: bool = False, wrangler: bool = False):
     """Save the bucket settings and prove they work before trusting them."""
+    if wrangler:
+        if not bucket.strip():
+            raise ValueError("a bucket name is required")
+        prefix = prefix.strip().strip("/")
+        b = {"transport": "wrangler", "bucket": bucket.strip(),
+             "prefix": (prefix + "/") if prefix else "", "with_key": bool(with_key),
+             "wrangler": find_wrangler()}
+        old = cfg.get("backup") or {}
+        if old.get("bucket") == b["bucket"]:
+            for keep in ("last", "last_id"):
+                if keep in old:
+                    b[keep] = old[keep]
+        # prove a write and a read both work before saving anything
+        probe = b["prefix"] + ".envkeep-check"
+        _put(b, None, probe, b"envkeep backup check\n")
+        if _get(b, None, probe) != b"envkeep backup check\n":
+            raise ValueError("the bucket did not return what was just written to it")
+        _wrangler(b, "r2", "object", "delete", f"{b['bucket']}/{probe}", "--remote")
+        cfg["backup"] = b
+        save_config(cfg)
+        return b
     endpoint = endpoint or (f"https://{account.strip()}.r2.cloudflarestorage.com" if account else "")
     if not endpoint or not bucket.strip() or not key_id.strip():
         raise ValueError("an account ID, a bucket name and an access key ID are all required")
@@ -1070,9 +1172,14 @@ def backup_run(cfg: dict, with_key: bool | None = None, source: str = "cli") -> 
                           for n, d in files.items()}}
     base = f"{b.get('prefix', '')}{snap}/"
     for name, data in files.items():
-        _s3(b, secret, "PUT", base + name, body=data)
+        _put(b, secret, base + name, data)
     # written last: a snapshot with a manifest is a snapshot that finished
-    _s3(b, secret, "PUT", base + "manifest.json", body=json.dumps(manifest, indent=2).encode())
+    _put(b, secret, base + "manifest.json", json.dumps(manifest, indent=2).encode())
+    if b.get("transport") == "wrangler":
+        # wrangler cannot list a bucket, so the snapshots are indexed in it
+        index = _backup_index(b)
+        _put(b, None, b.get("prefix", "") + "index.json",
+             json.dumps(sorted(set(index + [snap])), indent=2).encode())
     b["last"], b["last_id"] = manifest["created"], snap
     cfg["backup"] = b
     save_config(cfg)
@@ -1080,11 +1187,23 @@ def backup_run(cfg: dict, with_key: bool | None = None, source: str = "cli") -> 
     return {"id": snap, "files": sorted(files), "key": manifest["includes_key"], "note": note}
 
 
+def _backup_index(b: dict) -> list:
+    raw = _get(b, None, b.get("prefix", "") + "index.json", missing_ok=True)
+    if raw is None:
+        return []
+    try:
+        return [s for s in json.loads(raw) if isinstance(s, str)]
+    except json.JSONDecodeError:
+        raise ValueError("the snapshot index in the bucket is damaged")
+
+
 def backup_list(cfg: dict) -> list:
     """Snapshot ids in the bucket, oldest first."""
     import xml.etree.ElementTree as ET
     b = backup_settings(cfg)
     secret = backup_secret(b)
+    if b.get("transport") == "wrangler":
+        return sorted(_backup_index(b))
     prefix, out, token = b.get("prefix", ""), [], None
     while True:
         q = {"list-type": "2", "delimiter": "/", "prefix": prefix}
@@ -1119,7 +1238,7 @@ def backup_restore(cfg: dict, dest: Path, snapshot: str | None = None) -> dict:
         raise ValueError(f"{dest} is not empty — restore into a new folder")
     base = f"{b.get('prefix', '')}{snapshot}/"
     try:
-        manifest = json.loads(_s3(b, secret, "GET", base + "manifest.json"))
+        manifest = json.loads(_get(b, secret, base + "manifest.json"))
     except json.JSONDecodeError:
         raise ValueError(f"snapshot {snapshot} has a damaged manifest")
     dest.mkdir(parents=True, exist_ok=True)
@@ -1127,7 +1246,7 @@ def backup_restore(cfg: dict, dest: Path, snapshot: str | None = None) -> dict:
     for name, info_ in manifest.get("files", {}).items():
         if "/" in name or name.startswith("."):
             raise ValueError(f"snapshot {snapshot} lists an unexpected file name")
-        data = _s3(b, secret, "GET", base + name)
+        data = _get(b, secret, base + name)
         if hashlib.sha256(data).hexdigest() != info_.get("sha256"):
             raise ValueError(f"{name} in snapshot {snapshot} does not match its checksum — "
                              f"nothing was kept from it")
@@ -1140,8 +1259,8 @@ def backup_restore(cfg: dict, dest: Path, snapshot: str | None = None) -> dict:
 
 def backup_status(cfg: dict) -> dict:
     b = cfg.get("backup") or {}
-    ready = bool(b.get("endpoint") and b.get("bucket") and b.get("key_id"))
-    return {"configured": ready, "endpoint": b.get("endpoint", ""), "bucket": b.get("bucket", ""),
+    ready = _backup_ready(b)
+    return {"configured": ready, "transport": b.get("transport", "s3"), "endpoint": b.get("endpoint", ""), "bucket": b.get("bucket", ""),
             "key_id": b.get("key_id", ""), "prefix": b.get("prefix", ""),
             "with_key": bool(b.get("with_key")), "last": b.get("last", ""),
             "last_id": b.get("last_id", ""), "key_protected": key_protected(cfg)}
@@ -1169,6 +1288,15 @@ def cmd_backup(args):
 
 def cmd_backup_setup(args):
     cfg = require_config()
+    if args.wrangler:
+        b = _backup_cli(backup_configure, cfg, bucket=args.bucket, key_id="", secret=None,
+                        prefix=args.prefix, with_key=args.with_key, wrangler=True)
+        print(f"✓ Backup is set up: bucket {b['bucket']}, through wrangler's own login.")
+        print("  envkeep holds no Cloudflare key. Run `envkeep backup` to take the first snapshot.")
+        return
+    if not args.key_id:
+        die("give --key-id (an R2 access key ID), or use --wrangler to go through "
+            "wrangler's login instead.")
     piped = None
     if not sys.stdin.isatty():
         piped = sys.stdin.read()
@@ -1213,7 +1341,7 @@ def cmd_backup_status(args):
         print("Offsite backup is not set up. Run `envkeep backup setup --help`.")
         return
     print(f"bucket    {s['bucket']}")
-    print(f"endpoint  {s['endpoint']}")
+    print(f"through   {'wrangler' if s['transport'] == 'wrangler' else s['endpoint']}")
     print(f"prefix    {s['prefix'] or '(none)'}")
     print(f"key       {'included, passphrase-encrypted' if s['with_key'] and s['key_protected'] else 'not included'}")
     print(f"last      {s['last'] or 'never'}")
@@ -3953,7 +4081,7 @@ function backupSection(j){
       catch(e){fail(e);}
       render();}},'Back up now');
     sec.append(h('div',{class:'kv'},
-      [['Bucket',b.bucket],['Last backup',when],['Your key',keyLine]].map(([k,v])=>
+      [['Bucket',b.bucket+(b.transport==='wrangler'?' (through wrangler)':'')],['Last backup',when],['Your key',keyLine]].map(([k,v])=>
         h('div',{class:'cmd'},h('span',{class:'what'},k),h('code',{title:v},v)))),
       h('div',{class:'inline'},btn,h('button',{class:'btn quiet',onclick:()=>{S.backupEdit=true;render();}},'Change bucket')),
       b.with_key&&b.key_protected?null:h('p',{class:'hint'},'Without your key, a restored vault cannot be opened. Keep a copy of the key somewhere safe, or set a passphrase and include it here.'),
@@ -3981,7 +4109,7 @@ function backupSection(j){
     h('div',{class:'two',style:'margin-bottom:10px'},keyId,secret),
     opt('Include my key','Uploads the key only in its passphrase-encrypted form'+(j.key_protected?'.':'. Set a passphrase above to turn this on.'),sw),
     h('div',{class:'inline'},go,b.configured?h('button',{class:'btn quiet',onclick:()=>{S.backupEdit=false;render();}},'Cancel'):null),
-    h('p',{class:'hint'},'Create the bucket and an R2 API token limited to it in the Cloudflare dashboard. The secret is stored in your Keychain.'));
+    h('p',{class:'hint'},'Create the bucket and an R2 API token limited to it in the Cloudflare dashboard. The secret is stored in your Keychain. Already signed in to wrangler? Run envkeep backup setup --wrangler --bucket NAME and no key is needed.'));
   return sec;
 }
 
@@ -4200,6 +4328,7 @@ def build_parser() -> argparse.ArgumentParser:
         epilog="only ciphertext is uploaded: vault.age, recipients.txt and, with\n"
                "--with-key, your passphrase-encrypted key. An unprotected key is\n"
                "never uploaded.\n\n"
+               "  envkeep backup setup --wrangler --bucket NAME\n"
                "  envkeep backup setup --account ID --bucket NAME --key-id ID\n"
                "  envkeep backup                  take a snapshot\n"
                "  envkeep backup list             snapshots in the bucket\n"
@@ -4213,7 +4342,9 @@ def build_parser() -> argparse.ArgumentParser:
     b = bsub.add_parser("setup", help="connect a bucket (secret access key on stdin)")
     b.add_argument("--account", help="Cloudflare account ID")
     b.add_argument("--bucket", required=True)
-    b.add_argument("--key-id", required=True, help="R2 access key ID")
+    b.add_argument("--key-id", help="R2 access key ID")
+    b.add_argument("--wrangler", action="store_true",
+                   help="go through wrangler's existing login — no access key needed")
     b.add_argument("--prefix", default="envkeep/", help="folder inside the bucket")
     b.add_argument("--endpoint", help="S3 endpoint, for a bucket that is not on R2")
     b.add_argument("--with-key", action="store_true",

@@ -463,6 +463,77 @@ class Backup(Case):
                       [(e["action"], e["name"], e["source"]) for e in g.ok("/api/log")["entries"]])
 
 
+FAKE_WRANGLER = """#!/usr/bin/env python3
+# a stand-in for `wrangler r2 object put|get|delete BUCKET/KEY --file F --remote`
+import os, shutil, sys
+a = sys.argv[1:]
+if a[:1] == ["--version"]:
+    print("4.0.0"); sys.exit(0)
+store = os.environ["FAKE_R2_DIR"]
+verb, target = a[2], a[3]
+path = os.path.join(store, target.replace("/", "__"))
+if "--remote" not in a:
+    print("ERROR would have used local storage"); sys.exit(1)
+if verb == "put":
+    shutil.copy(a[a.index("--file") + 1], path)
+elif verb == "get":
+    if not os.path.exists(path):
+        print("ERROR The specified key does not exist."); sys.exit(1)
+    shutil.copy(path, a[a.index("--file") + 1])
+elif verb == "delete":
+    os.path.exists(path) and os.unlink(path)
+"""
+
+
+class BackupThroughWrangler(Case):
+    def setUp(self):
+        super().setUp()
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        (bindir / "wrangler").write_text(FAKE_WRANGLER)
+        (bindir / "wrangler").chmod(0o755)
+        self.store = self.tmp / "r2"
+        self.store.mkdir()
+        self.m = self.machine().init()
+        self.m.env["PATH"] = f"{bindir}{os.pathsep}{self.m.env['PATH']}"
+        self.m.env["FAKE_R2_DIR"] = str(self.store)
+        self.m.set("app/KEY", "s3cret")
+
+    def test_setup_backup_list_and_restore_without_any_key(self):
+        self.m.ok("backup", "setup", "--wrangler", "--bucket", "vault-backups")
+        cfg = self.m.config()["backup"]
+        self.assertEqual(cfg["transport"], "wrangler")
+        self.assertNotIn("key_id", cfg)
+        self.assertEqual(os.listdir(self.store), [])           # the probe was cleaned up
+        self.m.ok("backup")
+        self.m.set("app/SECOND", "2")
+        time.sleep(1.1)                                        # snapshot ids are per second
+        self.m.ok("backup")
+        snaps = self.m.ok("backup", "list").split()
+        self.assertEqual(len(snaps), 2)
+        blob = b"".join(p.read_bytes() for p in self.store.iterdir())
+        self.assertNotIn(b"s3cret", blob)
+        self.assertNotIn(b"AGE-SECRET-KEY", blob)
+        dest = self.tmp / "restored"
+        self.m.ok("backup", "restore", "--to", str(dest), "--snapshot", snaps[0])
+        first = dest / "vault.age"
+        self.assertNotEqual(first.read_bytes(), (self.m.vault / "vault.age").read_bytes())
+        latest = self.tmp / "latest"
+        self.m.ok("backup", "restore", "--to", str(latest))
+        self.assertEqual((latest / "vault.age").read_bytes(),
+                         (self.m.vault / "vault.age").read_bytes())
+        # the saved command still works from a bare PATH, as in the Mac app
+        self.m.env["PATH"] = "/usr/bin:/bin"
+        self.assertEqual(len(self.m.ok("backup", "list").split()), 2)
+
+    def test_setup_fails_cleanly_when_the_bucket_cannot_be_written(self):
+        self.store.chmod(0o500)
+        self.addCleanup(lambda: self.store.chmod(0o700))
+        r = self.m.run("backup", "setup", "--wrangler", "--bucket", "vault-backups")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("backup", self.m.config())
+
+
 class Rotation(Case):
     def test_rotate_identity_keeps_every_secret_readable(self):
         m = self.machine().init()

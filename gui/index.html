@@ -1006,7 +1006,7 @@ function backupSection(j){
       catch(e){fail(e);}
       render();}},'Back up now');
     sec.append(h('div',{class:'kv'},
-      [['Bucket',b.bucket],['Last backup',when],['Your key',keyLine]].map(([k,v])=>
+      [['Bucket',b.bucket+(b.transport==='wrangler'?' (through wrangler)':'')],['Last backup',when],['Your key',keyLine]].map(([k,v])=>
         h('div',{class:'cmd'},h('span',{class:'what'},k),h('code',{title:v},v)))),
       h('div',{class:'inline'},btn,h('button',{class:'btn quiet',onclick:()=>{S.backupEdit=true;render();}},'Change bucket')),
       b.with_key&&b.key_protected?null:h('p',{class:'hint'},'Without your key, a restored vault cannot be opened. Keep a copy of the key somewhere safe, or set a passphrase and include it here.'),
@@ -1034,7 +1034,7 @@ function backupSection(j){
     h('div',{class:'two',style:'margin-bottom:10px'},keyId,secret),
     opt('Include my key','Uploads the key only in its passphrase-encrypted form'+(j.key_protected?'.':'. Set a passphrase above to turn this on.'),sw),
     h('div',{class:'inline'},go,b.configured?h('button',{class:'btn quiet',onclick:()=>{S.backupEdit=false;render();}},'Cancel'):null),
-    h('p',{class:'hint'},'Create the bucket and an R2 API token limited to it in the Cloudflare dashboard. The secret is stored in your Keychain.'));
+    h('p',{class:'hint'},'Create the bucket and an R2 API token limited to it in the Cloudflare dashboard. The secret is stored in your Keychain. Already signed in to wrangler? Run envkeep backup setup --wrangler --bucket NAME and no key is needed.'));
   return sec;
 }
 
