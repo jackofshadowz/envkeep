@@ -40,7 +40,8 @@ def cmd_machine_add(args):
                              text=True).stdout.strip()
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
-    machines[name] = {"pubkey": pub, "projects": projects, "added": now_iso()}
+    machines[name] = {"pubkey": pub, "projects": projects, "added": now_iso(),
+                      "fetch": bundle_fetch_id(secret)}
     encrypt_vault(cfg, data)
     git_commit_push(cfg, f"add machine {name}")
     log_access(cfg, "machine-add", f"{name} ({', '.join(projects)})")
@@ -57,9 +58,14 @@ def cmd_machine_add(args):
         print("  key     shown once, below. Store it as a secret on that machine.",
               file=sys.stderr)
         print(secret)
+    url = (cfg.get("backup") or {}).get("bundle_url", "")
     print("  On the machine, with envkeep and age installed:\n"
-          f"    ENVKEEP_BUNDLE={name}.age ENVKEEP_MACHINE_KEY=… envkeep run "
+          f"    ENVKEEP_BUNDLE={url or name + '.age'} ENVKEEP_MACHINE_KEY=… envkeep run "
           f"{projects[0]} -- COMMAND", file=sys.stderr)
+    if _backup_ready(cfg.get("backup") or {}):
+        print("  The bundle is uploaded to your backup bucket with the next backup"
+              + ("." if url else ";\n  `envkeep machine url --help` says how a machine "
+                 "can fetch it from there."), file=sys.stderr)
 
 
 def cmd_machine_list(args):
@@ -70,8 +76,10 @@ def cmd_machine_list(args):
         return
     for name in sorted(machines):
         m = machines[name]
+        up = read_state(BUNDLE_STATE).get(m.get("fetch", ""), {})
         print(f"{name}\t {', '.join(m.get('projects', []))}\t added "
-              f"{m.get('added', '?')[:10]}\t {machines_dir(cfg) / (name + '.age')}")
+              f"{m.get('added', '?')[:10]}\t {machines_dir(cfg) / (name + '.age')}\t "
+              + (f"uploaded {up['when'][:16]}" if up.get("when") else "not uploaded"))
 
 
 @mutating
@@ -106,3 +114,37 @@ def cmd_machine_export(args):
         sys.stdout.write(f.read_text())
 
 
+
+
+def cmd_machine_url(args):
+    """Record (or show) the address machines fetch their bundles from."""
+    cfg = require_config()
+    b = cfg.get("backup") or {}
+    if args.url is None:
+        print(b.get("bundle_url") or "(not set)")
+        return
+    if args.url in ("off", "none", ""):
+        b.pop("bundle_url", None)
+        print("✓ Cleared. Machines need their bundle copied to them again.")
+    else:
+        if not args.url.lower().startswith("https://"):
+            die("the address must start with https://")
+        b["bundle_url"] = args.url.rstrip("/") + "/"
+        print(f"✓ Machines fetch their bundles from {b['bundle_url']}")
+        print("  On a machine:  ENVKEEP_BUNDLE=" + b["bundle_url"]
+              + " ENVKEEP_MACHINE_KEY=… envkeep run PROJECT -- COMMAND")
+    cfg["backup"] = b
+    save_config(cfg)
+
+
+def cmd_pull(args):
+    """On a machine: download its bundle to a file, to use without a network."""
+    where = args.url or bundle_path()
+    if not is_url(where):
+        die("give the address bundles are published at: envkeep pull https://…")
+    blob = fetch_bundle(where, machine_key_text())
+    out = Path(args.output).expanduser()
+    out.write_bytes(blob)
+    out.chmod(0o600)
+    print(f"✓ Wrote {out}  (ciphertext; only this machine's key opens it)")
+    print(f"  ENVKEEP_BUNDLE={out} ENVKEEP_MACHINE_KEY=… envkeep run PROJECT -- COMMAND")

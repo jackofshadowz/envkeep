@@ -51,6 +51,8 @@ So you can just tell your coding agent:
 | 🤖 **MCP server** | `envkeep mcp` gives an agent tools to list secrets and run commands with them. No tool returns a raw value. |
 | 📦 **Machine keys** | A sandbox, CI job or second computer gets a key that opens one project and nothing else, read-only. |
 | 🕵️ **Leak check** | `envkeep scan` finds vault values left in files, logs or a commit, and names the secret without printing it. |
+| 🧹 **Sweep** | `envkeep sweep` reads agent transcripts, shell history and `.env` files and lists which secrets are written down in plain text. |
+| 🧯 **Recovery** | `envkeep recover` sets up a new computer from the backup; `envkeep recovery-sheet` writes the page to print that says how. |
 | ☁️ **Offsite backup** | Copies the encrypted vault to a Cloudflare R2 bucket you own after every change. Only ciphertext is uploaded. |
 | ↩️ **Undo** | A deleted secret can be restored for 30 days, and the last five values of each secret are kept. |
 | 🔁 **Rotation reminders** | `envkeep remind NAME 90` marks a secret as due every 90 days; `envkeep due` and the app list what is due. |
@@ -171,12 +173,27 @@ envkeep machine export e2b-tests -o e2b-tests.age      # ciphertext, safe to cop
 envkeep machine list | rm e2b-tests
 #   …then on that machine (needs only envkeep + age):
 #   ENVKEEP_BUNDLE=e2b-tests.age ENVKEEP_MACHINE_KEY=AGE-SECRET-KEY-… envkeep run my-app -- npm test
+#   …or let the machine fetch its own bundle (see "Machine keys" below):
+#   ENVKEEP_BUNDLE=https://envkeep-bundles.example.workers.dev ENVKEEP_MACHINE_KEY=… envkeep run my-app -- npm test
+envkeep machine url https://envkeep-bundles.example.workers.dev   # record that address
+envkeep pull -o bundle.age               # on the machine: save the bundle for offline use
 
 # leak check: is a vault value sitting in plain text somewhere?
 envkeep scan                             # this folder (what git would track)
 envkeep scan --staged                    # what is about to be committed
 some-command | envkeep scan -            # a log or transcript
 envkeep scan --install-hook              # check every commit in this repo
+
+# sweep: which secrets are written down in plain text on this computer?
+envkeep sweep                            # agent transcripts and shell history
+envkeep sweep ~/code --files 3           # …and .env files under ~/code, with file names
+envkeep sweep --json                     # for programs; names and places, never values
+
+# health and recovery
+envkeep doctor [--json]                  # tools, key, permissions, sync, backup, app version
+envkeep recovery-sheet --open            # a page to print: how to get the vault back
+envkeep recover --wrangler --bucket NAME # on a new computer: fetch vault + key from the backup
+envkeep recover --from FOLDER            # …or from a folder holding the three files
 
 # history and rotation
 envkeep history my-app/STRIPE_KEY        # when it changed (shapes only, never values)
@@ -298,6 +315,10 @@ One-click presets in Settings:
 - **Clipboard auto-clear** — copied secret *values* are wiped from the pasteboard ~45s later (native app).
 - **Audit log** — every read/write is appended to `~/.config/envkeep/access.log` (names + actions, **never values**), with who asked: the program that ran envkeep and the folder it ran in, e.g. `claude in ~/code/storefront`. Browse and filter it in the app under **Activity**. The label is for reading the log, not a security boundary; a caller can name itself with `ENVKEEP_AGENT`.
 - **Machine keys** — `envkeep machine add NAME PROJECT` writes `machines/NAME.age` in the vault folder: only that project's current values, encrypted to that machine's key alone, rewritten on every change. With `ENVKEEP_BUNDLE` and `ENVKEEP_MACHINE_KEY` set, envkeep on the other machine reads from the bundle and refuses every write. The key is written to a file or shown once in a terminal, never printed into an agent's transcript. Removing a machine deletes its bundle, but a copy it already holds still opens, so rotate what it could read if the key may have leaked.
+- **Fetching a bundle** — every backup also uploads each machine's bundle to the backup bucket as `<prefix>machines/<40 hex characters>.age`. The name is a hash of the machine's key, so the machine can work it out and nobody else can guess or list it, and the file is ciphertext only that key opens. The bucket stays private; to let sandboxes fetch from it, deploy the small Worker in [`workers/bundles/`](workers/bundles/), which serves that one folder by exact name and returns 404 for everything else (the vault snapshots included). Then a machine needs two environment variables: `ENVKEEP_BUNDLE=https://…` and `ENVKEEP_MACHINE_KEY`. The last bundle fetched is kept in `~/.cache/envkeep/` and used if the address is unreachable.
+- **Sweep** — `envkeep sweep` looks for current vault values in agent folders (`~/.claude`, `~/.codex`, `~/.gemini`, `~/.cursor` and others), shell history, and `.env` files under any folder you name. It reports the secret and the kind of place, never the value, and exits 1 when it finds something. Values are also matched in their JSON-escaped form, which is how a transcript stores them. An agent that runs `envkeep get` puts the value in its transcript; `envkeep run` and the MCP server do not.
+- **Recovery** — `envkeep recover` is for a computer with no vault: it downloads the newest snapshot, checks each file against its checksum, and puts the vault and the passphrase-encrypted key in place, refusing to write over a vault or key that is already there. After it, the passphrase is the only thing needed. `envkeep recovery-sheet` writes a page to print with the bucket, the exact command and a line for the passphrase; it holds no secret and no key.
+- **Doctor** — `envkeep doctor` checks the tools, file permissions, whether agents can read without a person, sync, the age of the newest snapshot against the vault, when the backup was last test-restored, whether a recovery sheet exists, and whether the Mac app matches the CLI. Exit 1 only for problems that stop envkeep working.
 - **MCP server** — `envkeep mcp` (stdio). Tools: `list_secrets`, `list_projects`, `describe_secret`, `run_with_secrets`, `scan_for_leaks`. `run_with_secrets` puts the values in the command's environment and replaces any that appear in its output with a placeholder. This narrows what reaches the conversation; an agent with a shell can still run `envkeep get`.
 - **Leak check** — `envkeep scan` looks for vault values (current, earlier, and secret-looking fields) in files and reports the file, line and secret name. It exits 1 when it finds something, so it works as a pre-commit hook (`envkeep scan --install-hook`). If the vault is locked the hook lets the commit through with a warning rather than blocking work.
 - **Revealed values hide themselves** — a value shown in the app is masked again after a minute.

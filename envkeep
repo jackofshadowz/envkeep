@@ -73,6 +73,7 @@ MANUAL_LOCK = CONFIG_DIR / ".manual-lock"     # you pressed Lock: no automatic u
 SYNC_STATE = CONFIG_DIR / ".sync-state"       # outcome of the last git commit/push
 BACKUP_STATE = CONFIG_DIR / ".backup-state"   # outcome of the last offsite backup
 BACKUP_LOCK = CONFIG_DIR / ".backup.lock"     # one background backup at a time
+BUNDLE_STATE = CONFIG_DIR / ".bundle-state"   # machine bundles already uploaded
 UNLOCK_KC_SERVICE = KEYCHAIN_SERVICE + "-unlock"
 # The Keychain is a macOS thing. Elsewhere (Linux CI, a sandbox) the cache and
 # the remembered passphrase simply are not available; everything else works.
@@ -791,31 +792,102 @@ def read_members(cfg: dict) -> list[dict]:
     return out
 
 
-def decrypt_bundle(path: str) -> dict:
-    """Open a machine bundle with the key in ENVKEEP_MACHINE_KEY(_FILE)."""
-    need("age")
-    f = Path(path).expanduser()
-    if not f.is_file():
-        die(f"no bundle at {f} (ENVKEEP_BUNDLE).")
+BUNDLE_HEAD = b"-----BEGIN AGE ENCRYPTED FILE-----"
+
+
+def bundle_fetch_id(machine_key: str) -> str:
+    """The name a machine's bundle is published under. It is derived from the
+    machine's key, so the machine can work it out and nobody else can guess
+    it; it says nothing about the key."""
+    return hashlib.sha256(b"envkeep bundle\n" + machine_key.strip().encode()).hexdigest()[:40]
+
+
+def machine_key_text() -> str:
     key = os.environ.get("ENVKEEP_MACHINE_KEY", "").strip()
     key_file = os.environ.get("ENVKEEP_MACHINE_KEY_FILE", "").strip()
-    if not key and not key_file:
+    if not key and key_file:
+        try:
+            text = Path(key_file).expanduser().read_text()
+        except OSError as e:
+            die(f"cannot read the machine key file ({e}).")
+        key = next((ln.strip() for ln in text.splitlines()
+                    if ln.strip().startswith("AGE-SECRET-KEY-")), "")
+    if not key:
         die("this is a machine bundle: put its key in ENVKEEP_MACHINE_KEY, or the "
             "path to it in ENVKEEP_MACHINE_KEY_FILE.")
-    tmpdir = None
+    return key
+
+
+def is_url(where: str) -> bool:
+    return where.lower().startswith(("https://", "http://"))
+
+
+def bundle_cache_file(fetch_id: str) -> Path:
+    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return base / APP / f"{fetch_id}.age"
+
+
+def fetch_bundle(url: str, key: str) -> bytes:
+    """Download this machine's bundle. `url` is where bundles are published;
+    the file name comes from the machine's key. What comes back is ciphertext.
+    The last good copy is kept, and used if the network is down."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" and u.hostname not in ("localhost", "127.0.0.1", "::1"):
+        die("a bundle is only fetched over https.")
+    fid = bundle_fetch_id(key)
+    full = url if u.path.endswith(".age") else url.rstrip("/") + f"/{fid}.age"
+    cache = bundle_cache_file(fid)
     try:
-        if key:
-            tmpdir = tempfile.mkdtemp(prefix="envkeep-")
-            kf = Path(tmpdir) / "key"
-            fd = os.open(str(kf), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w") as fh:
-                fh.write(key + "\n")
-        else:
-            kf = Path(key_file).expanduser()
-        out = subprocess.run(["age", "-d", "-i", str(kf), str(f)], capture_output=True)
+        req = urllib.request.Request(full, headers={"User-Agent": f"envkeep/{__version__}"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            blob = resp.read(20_000_000)
+        if not blob.startswith(BUNDLE_HEAD):
+            raise ValueError("what came back is not a bundle")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        why = getattr(e, "reason", None) or e
+        if isinstance(e, urllib.error.HTTPError) and e.code in (403, 404):
+            why = ("there is no bundle for this key there — check the URL, and that "
+                   "the machine still exists (`envkeep machine list`)")
+        elif cache.is_file():
+            info(f"envkeep: could not fetch the bundle ({why}); using the copy from "
+                 f"{datetime.fromtimestamp(cache.stat().st_mtime):%Y-%m-%d %H:%M}.")
+            return cache.read_bytes()
+        die(f"could not fetch the bundle: {why}")
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_name(f".{cache.name}.{os.getpid()}")
+        tmp.write_bytes(blob)
+        tmp.chmod(0o600)
+        tmp.replace(cache)
+    except OSError:
+        pass                                  # a cache is a convenience
+    return blob
+
+
+def decrypt_bundle(path: str) -> dict:
+    """Open a machine bundle with the key in ENVKEEP_MACHINE_KEY(_FILE).
+    ENVKEEP_BUNDLE is a file, or the https address bundles are published at."""
+    need("age")
+    key = machine_key_text()
+    if is_url(path):
+        blob = fetch_bundle(path, key)
+    else:
+        f = Path(path).expanduser()
+        if not f.is_file():
+            die(f"no bundle at {f} (ENVKEEP_BUNDLE).")
+        blob = f.read_bytes()
+    tmpdir = tempfile.mkdtemp(prefix="envkeep-")
+    try:
+        kf = Path(tmpdir) / "key"
+        fd = os.open(str(kf), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(key + "\n")
+        out = subprocess.run(["age", "-d", "-i", str(kf)], input=blob, capture_output=True)
     finally:
-        if tmpdir:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+        shutil.rmtree(tmpdir, ignore_errors=True)
     if out.returncode != 0:
         die(f"the machine key does not open this bundle ({out.stderr.decode().strip()})")
     try:
@@ -894,6 +966,10 @@ def write_machine_bundles(cfg: dict, data: dict):
     for f in folder.glob("*.age"):                   # machines that were removed
         if f.stem not in machines:
             f.unlink()
+    # Which published name belongs to which machine, for the uploader. The
+    # names are not secret from anyone who can already read this folder.
+    index = {name: m["fetch"] for name, m in machines.items() if m.get("fetch")}
+    (folder / "index.json").write_text(json.dumps(index, indent=2, sort_keys=True) + "\n")
 
 
 def encrypt_vault(cfg: dict, data: dict):
@@ -1327,6 +1403,49 @@ def _get(b: dict, secret, key: str, missing_ok: bool = False):
         shutil.rmtree(d, ignore_errors=True)
 
 
+def _delete(b: dict, secret, key: str):
+    if b.get("transport") == "wrangler":
+        _wrangler(b, "r2", "object", "delete", f"{b['bucket']}/{key}", "--remote")
+    else:
+        _s3(b, secret, "DELETE", key)
+
+
+def publish_bundles(cfg: dict, b: dict, secret) -> int:
+    """Put each machine's bundle in the bucket, under a name only that machine
+    can work out, so a sandbox can fetch it. Only bundles that changed are
+    sent, and those of removed machines are taken away. A bundle is ciphertext
+    for one machine's key; this never fails the backup it rides on."""
+    folder = machines_dir(cfg)
+    try:
+        index = json.loads((folder / "index.json").read_text())
+    except (OSError, ValueError):
+        index = {}
+    state, sent = read_state(BUNDLE_STATE), 0
+    base = b.get("prefix", "") + "machines/"
+    for name, fid in index.items():
+        f = folder / f"{name}.age"
+        if not f.is_file() or not re.fullmatch(r"[0-9a-f]{40}", str(fid)):
+            continue
+        data = f.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if state.get(fid, {}).get("sha256") == digest or not data.startswith(BUNDLE_HEAD):
+            continue
+        try:
+            _put(b, secret, f"{base}{fid}.age", data)
+        except ValueError:
+            continue
+        state[fid] = {"sha256": digest, "when": now_iso()}
+        sent += 1
+    for fid in [k for k in state if k not in index.values()]:
+        try:
+            _delete(b, secret, f"{base}{fid}.age")
+            del state[fid]
+        except ValueError:
+            pass
+    write_state(BUNDLE_STATE, state)
+    return sent
+
+
 def backup_secret(b: dict):
     if b.get("transport") == "wrangler":
         return None                           # wrangler holds its own login
@@ -1486,9 +1605,11 @@ def backup_run(cfg: dict, with_key: bool | None = None, source: str = "cli") -> 
         _put(b, None, b.get("prefix", "") + "index.json",
              json.dumps(sorted(set(index + [snap])), indent=2).encode())
     pruned = backup_prune(b, secret, snap)
+    bundles = publish_bundles(cfg, b, secret)
     write_state(BACKUP_STATE, {"ok": True, "last": manifest["created"], "last_id": snap,
                                "key": manifest["includes_key"]})
-    log_access(cfg, "backup", snap + (f" (removed {pruned} old)" if pruned else ""), source)
+    log_access(cfg, "backup", snap + (f" (removed {pruned} old)" if pruned else "")
+               + (f" ({bundles} machine bundle(s) sent)" if bundles else ""), source)
     return {"id": snap, "files": sorted(files), "key": manifest["includes_key"], "note": note}
 
 
@@ -1516,11 +1637,7 @@ def backup_prune(b: dict, secret, newest: str) -> int:
             base = f"{b.get('prefix', '')}{snap}/"
             for name in SNAPSHOT_FILES:
                 try:                      # a file that is not there is fine
-                    if b.get("transport") == "wrangler":
-                        _wrangler(b, "r2", "object", "delete",
-                                  f"{b['bucket']}/{base}{name}", "--remote")
-                    else:
-                        _s3(b, secret, "DELETE", base + name)
+                    _delete(b, secret, base + name)
                 except ValueError:
                     pass
         if gone and b.get("transport") == "wrangler":
@@ -2319,52 +2436,88 @@ def cmd_ping(args):
     sys.exit(1 if blockers else 0)
 
 
-def cmd_doctor(args):
-    """Check every part of the setup that can silently break, in one pass."""
+def _age_of(stamp: str):
+    """Days since an ISO timestamp, or None."""
+    try:
+        then = datetime.fromisoformat(stamp)
+    except (TypeError, ValueError):
+        return None
+    if then.tzinfo is None:
+        then = then.astimezone()
+    return (datetime.now().astimezone() - then).total_seconds() / 86400
+
+
+def doctor(cfg_only: bool = False) -> dict:
+    """Check every part of the setup that can silently break, in one pass.
+    -> {"ok": [...], "warn": [...], "bad": [...]}"""
     ok, warn, bad = [], [], []
+    out = {"ok": ok, "warn": warn, "bad": bad}
 
     def check(cond, good, problem, fatal=True):
         (ok if cond else (bad if fatal else warn)).append(good if cond else problem)
 
-    for tool in ("age", "git"):
+    for tool in ("age", "age-keygen", "git"):
         check(shutil.which(tool) is not None, f"{tool} found",
               f"{tool} is not on PATH", fatal=(tool != "git"))
+    if shutil.which("age"):
+        v = subprocess.run(["age", "--version"], capture_output=True, text=True).stdout.strip()
+        m = re.search(r"(\d+)\.(\d+)", v)
+        if m:
+            check((int(m.group(1)), int(m.group(2))) >= (1, 1), f"age {v.lstrip('v')}",
+                  f"age {v} is old — `brew upgrade age` (1.1 or newer)", fatal=False)
 
     cfg = load_config()
     check(bool(cfg.get("vault_dir")), "config present",
-          "no config — run `envkeep init`")
+          "no config — run `envkeep init`, or `envkeep recover` to restore from a backup")
     if not cfg.get("vault_dir"):
-        report_doctor(ok, warn, bad)
-        return
+        return out
 
     vd, vf = vault_dir(cfg), vault_file(cfg)
     check(vd.exists(), f"vault dir {vd}", f"vault dir missing: {vd}")
     check(vf.exists(), "vault.age present", f"no vault.age in {vd}")
 
+    mode = CONFIG_DIR.stat().st_mode & 0o777
+    check(mode & 0o077 == 0, "config folder is private",
+          f"{CONFIG_DIR} is readable by other users (mode {mode:o}) — run: "
+          f"chmod 700 {CONFIG_DIR}", fatal=False)
     idf = ENC_IDENTITY if key_protected(cfg) else IDENTITY_FILE
     check(idf.exists(), f"identity {idf.name}", f"identity missing: {idf}")
-    if idf.exists():
-        mode = idf.stat().st_mode & 0o777
-        check(mode == 0o600, "identity permissions are 0600",
-              f"identity is mode {mode:o}, expected 600 — run: chmod 600 {idf}",
-              fatal=False)
+    for f in (idf, SESSION_ID, CONFIG_FILE):
+        if f.exists():
+            mode = f.stat().st_mode & 0o777
+            check(mode & 0o077 == 0, f"{f.name} permissions are private",
+                  f"{f.name} is mode {mode:o}, expected 600 — run: chmod 600 {f}",
+                  fatal=False)
+    if key_protected(cfg) and IDENTITY_FILE.exists():
+        warn.append(f"an unprotected copy of your key is still at {IDENTITY_FILE} — "
+                    f"delete it; the passphrase protects nothing while it is there")
 
+    # -- will an agent get an answer without a person?
+    if not key_protected(cfg):
+        warn.append("the key has no passphrase: anything that can read your files can "
+                    "read the vault, and the key is never backed up — `envkeep protect-key`")
+    elif MANUAL_LOCK.exists():
+        warn.append("locked on purpose: agents get no secrets until someone runs "
+                    "`envkeep unlock`")
+    elif auto_unlock_on(cfg):
+        if HAVE_KEYCHAIN and not kc_get("passphrase", UNLOCK_KC_SERVICE):
+            warn.append("unlocking by itself is on, but the passphrase is not in the "
+                        "Keychain — run `envkeep unlock --remember` again")
+        else:
+            ok.append("unlocks by itself (agents are never asked for the passphrase)")
+    else:
+        warn.append("agents are blocked whenever the key is locked — "
+                    "`envkeep unlock --remember` lets it open by itself")
+
+    data = None
     try:
         pub = age_pubkey()
         recips = read_recipients(cfg)
         check(bool(recips), f"{len(recips)} recipient(s)", "recipients.txt is empty")
         check(pub in recips, "your key is a recipient",
               "YOUR KEY IS NOT A RECIPIENT — the next write would lock you out")
-    except Locked:
-        warn.append("key is passphrase-locked — run `envkeep unlock` for a full check")
-        report_doctor(ok, warn, bad)
-        return
-    except SystemExit:
-        bad.append("could not read your public key from the identity file")
-
-    try:
         data = decrypt_vault(cfg)
-        check(True, f"vault decrypts ({len(data['secrets'])} secrets)", "")
+        ok.append(f"vault decrypts ({len(data['secrets'])} secrets)")
         dupes = {}
         for n in data["secrets"]:
             dupes.setdefault(norm_name(n), []).append(n)
@@ -2373,9 +2526,20 @@ def cmd_doctor(args):
               "names that differ only by case/separator: "
               + "; ".join(", ".join(c) for c in clashes), fatal=False)
     except Locked:
-        warn.append("key is locked — skipped the decrypt check")
-    except SystemExit:
-        bad.append("vault does NOT decrypt with your key")
+        warn.append("key is passphrase-locked — run `envkeep unlock` for a full check")
+    except SystemExit as e:
+        bad.append(str(getattr(e, "msg", "")) or "the vault does NOT decrypt with your key")
+
+    if data is not None:
+        due = [n for n, e in data["secrets"].items()
+               if rotation_due(e) and days_until(rotation_due(e)) < 0]
+        if due:
+            warn.append(f"{len(due)} secret(s) are overdue for rotation — `envkeep due`")
+        for name, m in sorted((data.get("machines") or {}).items()):
+            check((machines_dir(cfg) / f"{name}.age").is_file(),
+                  f"machine '{name}' has its bundle",
+                  f"machine '{name}' has no bundle — any `envkeep set` rewrites it",
+                  fatal=False)
 
     if cache_enabled(cfg):
         check(cache_fresh(cfg), "Keychain cache matches the vault",
@@ -2384,11 +2548,14 @@ def cmd_doctor(args):
     else:
         ok.append("cache off (decrypt-on-demand)")
 
+    # -- copies of the vault somewhere else
+    remote = False
     if is_git_repo(cfg):
         up = git_upstream(cfg)
         if up is None:
             ok.append("vault git repo (local only, no remote)")
         else:
+            remote = True
             r = git(cfg, "rev-list", "--left-right", "--count", "@{u}...HEAD")
             behind, ahead = (r.stdout.split() + ["?", "?"])[:2] if r.returncode == 0 \
                 else ("?", "?")
@@ -2400,8 +2567,58 @@ def cmd_doctor(args):
         st = git(cfg, "status", "--porcelain")
         check(not st.stdout.strip(), "vault repo is clean",
               "vault repo has uncommitted changes", fatal=False)
+        sync = read_state(SYNC_STATE)
+        if sync and not sync.get("ok", True):
+            warn.append(f"the last sync failed: {sync.get('error', '?')}")
     else:
         ok.append("vault dir is not a git repo (no sync)")
+
+    bs = backup_status(cfg)
+    if not bs["configured"]:
+        (warn if not remote else ok).append(
+            "no offsite backup" + ("" if remote else
+                                   ": this computer holds the only copy of the vault — "
+                                   "`envkeep backup setup --help`"))
+    else:
+        if bs["error"]:
+            bad.append(f"the last backup failed: {bs['error']}")
+        age = _age_of(bs["last"])
+        changed = _age_of(datetime.fromtimestamp(vf.stat().st_mtime).astimezone().isoformat()) \
+            if vf.exists() else None
+        if age is None:
+            warn.append("no snapshot has been uploaded yet — run `envkeep backup`")
+        elif changed is not None and age - changed > 1 / 24:
+            # the vault changed more than an hour after the newest snapshot
+            warn.append(f"the newest snapshot ({bs['last_id']}) is older than the vault — "
+                        + ("run `envkeep backup`" if bs["auto"] else
+                           "automatic backup is off; run `envkeep backup`"))
+        else:
+            ok.append(f"backed up to {bs['bucket']} (snapshot {bs['last_id']})")
+        checked = _age_of(bs["verified"])
+        check(checked is not None and checked <= 2 * VERIFY_EVERY_DAYS,
+              f"backup test-restored {bs['verified'][:10]}",
+              "the backup has " + ("never been test-restored" if checked is None else
+                                   f"not been test-restored for {checked:.0f} days")
+              + " — run `envkeep backup verify`", fatal=False)
+        check(bs["with_key"] and bs["key_protected"], "the backup includes your encrypted key",
+              "the backup does not include your key: a restored vault cannot be opened "
+              "without another copy of it — `envkeep backup --with-key`", fatal=False)
+    sheet = _age_of(cfg.get("recovery_sheet", ""))
+    check(sheet is not None, f"recovery sheet made {cfg.get('recovery_sheet', '')[:10]}",
+          "no recovery sheet — `envkeep recovery-sheet` writes one to print", fatal=False)
+
+    # -- the Mac app, when it is installed
+    plist = Path("/Applications/Envkeep.app/Contents/Info.plist")
+    if plist.is_file():
+        try:
+            import plistlib
+            app = str(plistlib.loads(plist.read_bytes()).get("CFBundleShortVersionString", ""))
+        except Exception:
+            app = ""
+        mine = ".".join(__version__.split(".")[:2])
+        check(app.startswith(mine), f"Envkeep.app {app}",
+              f"Envkeep.app is {app or 'an unknown version'} and this CLI is "
+              f"{__version__} — rebuild it with ./build-app.sh", fatal=False)
 
     try:
         ACCESS_LOG.parent.mkdir(parents=True, exist_ok=True)
@@ -2410,8 +2627,16 @@ def cmd_doctor(args):
         ok.append("access log writable")
     except OSError as e:
         warn.append(f"access log not writable: {e}")
+    return out
 
-    report_doctor(ok, warn, bad)
+
+def cmd_doctor(args):
+    r = doctor()
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": not r["bad"], "version": __version__, "passed": r["ok"],
+                          "warnings": r["warn"], "problems": r["bad"]}, indent=2))
+        sys.exit(1 if r["bad"] else 0)
+    report_doctor(r["ok"], r["warn"], r["bad"])
 
 
 def report_doctor(ok, warn, bad):
@@ -3131,32 +3356,40 @@ def _plain_url(v: str) -> bool:
     return bool(m) and "@" not in m.group(1) and not m.group(3)
 
 
-def scan_needles(data: dict) -> list:
-    """[(bytes, description)] for everything in the vault worth looking for,
-    longest first. Descriptions name the secret; they never contain a value."""
+def vault_strings(data: dict) -> list:
+    """[(bytes, secret name, kind)] for everything in the vault worth looking
+    for. kind is "the value", "an earlier value" or "the K field", with
+    "part of " in front for one line of a multi-line value."""
     found = {}
 
-    def add(value: str, what: str):
+    def add(value: str, name: str, kind: str):
         value = value.strip()
         if len(value) < 8 or _plain_url(value):
             return
-        found.setdefault(value.encode(), what)
+        found.setdefault(value.encode(), (name, kind))
         if "\n" in value:                    # a PEM pasted line by line
             for line in value.splitlines():
                 line = line.strip()
                 if len(line) >= 24 and not line.startswith("-----"):
-                    found.setdefault(line.encode(), f"part of {what}")
+                    found.setdefault(line.encode(), (name, "part of " + kind))
 
     for name, entry in sorted(data["secrets"].items()):
-        add(secret_value(entry), f"the value of {name}")
+        add(secret_value(entry), name, "the value")
         for k, v in secret_fields(entry).items():
             # fields are often not secret at all (a username, a dashboard URL)
             if SECRET_FIELD.search(k) or (len(v) >= 20 and not re.search(r"\s", v)
                                          and re.search(r"\d", v) and re.search(r"[A-Za-z]", v)):
-                add(v, f"the {k} field of {name}")
+                add(v, name, f"the {k} field")
         for h in secret_history(entry):
-            add(h["value"], f"an earlier value of {name}")
-    return sorted(found.items(), key=lambda kv: -len(kv[0]))
+            add(h["value"], name, "an earlier value")
+    return [(needle, name, kind) for needle, (name, kind) in found.items()]
+
+
+def scan_needles(data: dict) -> list:
+    """[(bytes, description)], longest first. Descriptions name the secret;
+    they never contain a value."""
+    return sorted(((needle, f"{kind} of {name}") for needle, name, kind in vault_strings(data)),
+                  key=lambda kv: -len(kv[0]))
 
 
 def scan_blob(blob: bytes, needles: list) -> list:
@@ -3352,7 +3585,8 @@ def cmd_machine_add(args):
                              text=True).stdout.strip()
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
-    machines[name] = {"pubkey": pub, "projects": projects, "added": now_iso()}
+    machines[name] = {"pubkey": pub, "projects": projects, "added": now_iso(),
+                      "fetch": bundle_fetch_id(secret)}
     encrypt_vault(cfg, data)
     git_commit_push(cfg, f"add machine {name}")
     log_access(cfg, "machine-add", f"{name} ({', '.join(projects)})")
@@ -3369,9 +3603,14 @@ def cmd_machine_add(args):
         print("  key     shown once, below. Store it as a secret on that machine.",
               file=sys.stderr)
         print(secret)
+    url = (cfg.get("backup") or {}).get("bundle_url", "")
     print("  On the machine, with envkeep and age installed:\n"
-          f"    ENVKEEP_BUNDLE={name}.age ENVKEEP_MACHINE_KEY=… envkeep run "
+          f"    ENVKEEP_BUNDLE={url or name + '.age'} ENVKEEP_MACHINE_KEY=… envkeep run "
           f"{projects[0]} -- COMMAND", file=sys.stderr)
+    if _backup_ready(cfg.get("backup") or {}):
+        print("  The bundle is uploaded to your backup bucket with the next backup"
+              + ("." if url else ";\n  `envkeep machine url --help` says how a machine "
+                 "can fetch it from there."), file=sys.stderr)
 
 
 def cmd_machine_list(args):
@@ -3382,8 +3621,10 @@ def cmd_machine_list(args):
         return
     for name in sorted(machines):
         m = machines[name]
+        up = read_state(BUNDLE_STATE).get(m.get("fetch", ""), {})
         print(f"{name}\t {', '.join(m.get('projects', []))}\t added "
-              f"{m.get('added', '?')[:10]}\t {machines_dir(cfg) / (name + '.age')}")
+              f"{m.get('added', '?')[:10]}\t {machines_dir(cfg) / (name + '.age')}\t "
+              + (f"uploaded {up['when'][:16]}" if up.get("when") else "not uploaded"))
 
 
 @mutating
@@ -3418,6 +3659,40 @@ def cmd_machine_export(args):
         sys.stdout.write(f.read_text())
 
 
+
+
+def cmd_machine_url(args):
+    """Record (or show) the address machines fetch their bundles from."""
+    cfg = require_config()
+    b = cfg.get("backup") or {}
+    if args.url is None:
+        print(b.get("bundle_url") or "(not set)")
+        return
+    if args.url in ("off", "none", ""):
+        b.pop("bundle_url", None)
+        print("✓ Cleared. Machines need their bundle copied to them again.")
+    else:
+        if not args.url.lower().startswith("https://"):
+            die("the address must start with https://")
+        b["bundle_url"] = args.url.rstrip("/") + "/"
+        print(f"✓ Machines fetch their bundles from {b['bundle_url']}")
+        print("  On a machine:  ENVKEEP_BUNDLE=" + b["bundle_url"]
+              + " ENVKEEP_MACHINE_KEY=… envkeep run PROJECT -- COMMAND")
+    cfg["backup"] = b
+    save_config(cfg)
+
+
+def cmd_pull(args):
+    """On a machine: download its bundle to a file, to use without a network."""
+    where = args.url or bundle_path()
+    if not is_url(where):
+        die("give the address bundles are published at: envkeep pull https://…")
+    blob = fetch_bundle(where, machine_key_text())
+    out = Path(args.output).expanduser()
+    out.write_bytes(blob)
+    out.chmod(0o600)
+    print(f"✓ Wrote {out}  (ciphertext; only this machine's key opens it)")
+    print(f"  ENVKEEP_BUNDLE={out} ENVKEEP_MACHINE_KEY=… envkeep run PROJECT -- COMMAND")
 # --------------------------------------------------------------------------- #
 # MCP server: tools for an agent that never hand over a raw value
 # --------------------------------------------------------------------------- #
@@ -3987,6 +4262,533 @@ def cmd_rotate_identity(args):
     print("  If the old key may be compromised, rotate the secret VALUES too.")
 
 
+# --------------------------------------------------------------------------- #
+# Sweep: where have vault values ended up in plain text on this computer?
+# --------------------------------------------------------------------------- #
+#
+# `envkeep scan` checks a repo. This looks at the places a value lands when an
+# agent or a person handles it: agent transcripts, shell history, and .env
+# files. Agents may read every secret, so the question worth asking is not
+# "who read it" but "where is it now written down".
+
+SWEEP_AGENTS = (("claude", ".claude"), ("codex", ".codex"), ("gemini", ".gemini"),
+                ("cursor", ".cursor"), ("grok", ".grok"), ("antigravity", ".antigravity"),
+                ("opencode", ".local/share/opencode"), ("aider", ".aider"),
+                ("goose", ".local/share/goose"), ("amp", ".local/share/amp"))
+SWEEP_HISTORY = (".zsh_history", ".bash_history", ".local/share/fish/fish_history",
+                 ".python_history", ".node_repl_history", ".psql_history",
+                 ".mysql_history", ".zsh_sessions")
+SWEEP_SKIP_DIRS = SCAN_SKIP_DIRS | {"extensions", "Cache", "CachedData", "GPUCache",
+                                    "Code Cache", "blob_storage", "bin", "lib"}
+ENV_FILE = re.compile(r"^(\.env(\..+)?|.+\.env|\.envrc)$")
+SWEEP_CHUNK = 8_000_000
+ANCHOR = 6          # every needle is at least 8 bytes long
+
+
+class ManyFinder:
+    """Find any of several hundred byte strings in one pass over the data.
+
+    Looking for each string in turn reads the data once per string, which is
+    minutes for a few gigabytes of transcripts. Instead, each string is
+    represented by a 6-byte piece of itself that starts with a byte which is
+    rare in the data; one regular expression finds those pieces, and each hit
+    is then compared with the whole string.
+    """
+
+    def __init__(self, needles: list, sample: bytes = b""):
+        self.needles = needles
+        self.longest = max((len(n) for n in needles), default=0)
+        freq = [1] * 256
+        for byte in sample[:4_000_000]:
+            freq[byte] += 1
+        self.anchors = {}
+        left = list(range(len(needles)))
+        while left:
+            reach = {}
+            for i in left:
+                for byte in set(needles[i][:len(needles[i]) - ANCHOR + 1]):
+                    reach[byte] = reach.get(byte, 0) + 1
+            best = min(reach, key=lambda byte: freq[byte] / reach[byte])
+            rest = []
+            for i in left:
+                at = needles[i][:len(needles[i]) - ANCHOR + 1].find(bytes([best]))
+                if at < 0:
+                    rest.append(i)
+                else:
+                    self.anchors.setdefault(needles[i][at:at + ANCHOR], []).append((i, at))
+            left = rest
+        self.regex = self._compile(list(self.anchors)) if self.anchors else None
+
+    @staticmethod
+    def _compile(words: list):
+        trie = {}
+        for w in words:
+            node = trie
+            for byte in w:
+                node = node.setdefault(byte, {})
+
+        def emit(node, depth):
+            if depth == ANCHOR:
+                return b""
+            alts = [re.escape(bytes([byte])) + emit(sub, depth + 1)
+                    for byte, sub in sorted(node.items())]
+            return alts[0] if len(alts) == 1 else b"(?:" + b"|".join(alts) + b")"
+
+        # a lookahead, so that pieces which overlap each other are all seen
+        return re.compile(b"(?=(" + emit(trie, 0) + b"))", re.S)
+
+    def search(self, blob: bytes, found: set):
+        """Add to `found` the index of every needle present in `blob`."""
+        if not self.regex:
+            return
+        for m in self.regex.finditer(blob):
+            for i, at in self.anchors[m.group(1)]:
+                if i not in found:
+                    start = m.start() - at
+                    if start >= 0 and blob.startswith(self.needles[i], start):
+                        found.add(i)
+
+    def search_file(self, path: Path, found: set) -> int:
+        """Read a file of any size in pieces. -> bytes read"""
+        total, tail = 0, b""
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(SWEEP_CHUNK)
+                if not chunk:
+                    break
+                total += len(chunk)
+                self.search(tail + chunk, found)
+                tail = chunk[-(self.longest - 1):] if self.longest > 1 else b""
+        return total
+
+
+def sweep_needles(data: dict) -> list:
+    """vault_strings, plus each value as it appears inside JSON (a transcript
+    stores a quote as \" and a line break as \n)."""
+    rows = vault_strings(data)
+    seen = {needle for needle, _, _ in rows}
+    for needle, name, kind in list(rows):
+        escaped = json.dumps(needle.decode(), ensure_ascii=False)[1:-1].encode()
+        if escaped not in seen and len(escaped) >= 8:
+            seen.add(escaped)
+            rows.append((escaped, name, kind))
+    return rows
+
+
+def _walk(root: Path, skip_dirs: set):
+    if root.is_file():
+        yield root
+        return
+    for folder, dirs, names in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        for n in names:
+            f = Path(folder) / n
+            if f.is_file() and not f.is_symlink():
+                yield f
+
+
+def sweep_places(folders: list, agents: bool = True, home: Path | None = None):
+    """Yield (place, path). place is an agent's name, "shell history" or
+    ".env file"."""
+    home = home or Path.home()
+    if agents:
+        for label, rel in SWEEP_AGENTS:
+            if (home / rel).exists():
+                for f in _walk(home / rel, SWEEP_SKIP_DIRS):
+                    yield f"{label} transcripts and files", f
+        for rel in SWEEP_HISTORY:
+            if (home / rel).exists():
+                for f in _walk(home / rel, set()):
+                    yield "shell history", f
+    for folder in folders:
+        root = Path(folder).expanduser()
+        if not root.exists():
+            die(f"no such folder: {folder}")
+        for f in _walk(root, SCAN_SKIP_DIRS):
+            if ENV_FILE.match(f.name) or root.is_file():
+                yield ".env file", f
+
+
+def sweep(cfg: dict, folders: list, agents: bool = True, progress=None) -> dict:
+    """-> {files, bytes, env_files, hits: {(name, kind): {place: [paths]}}}"""
+    rows = sweep_needles(decrypt_vault(cfg))
+    keep_out = [p.resolve() for p in (CONFIG_DIR, vault_dir(cfg))]
+    finder, out = None, {"files": 0, "bytes": 0, "env_files": 0, "hits": {}}
+    for place, path in sweep_places(folders, agents):
+        try:
+            real = path.resolve()
+            if any(k == real or k in real.parents for k in keep_out):
+                continue                      # envkeep's own files are ciphertext or names
+            if finder is None:
+                with open(path, "rb") as fh:
+                    finder = ManyFinder([n for n, _, _ in rows], fh.read(4_000_000))
+            found = set()
+            out["bytes"] += finder.search_file(path, found)
+        except OSError:
+            continue
+        out["files"] += 1
+        out["env_files"] += place == ".env file"
+        for i in found:
+            _, name, kind = rows[i]
+            out["hits"].setdefault((name, kind.replace("part of ", "")), {}) \
+                .setdefault(place, []).append(str(path))
+        if progress and out["files"] % 500 == 0:
+            progress(out)
+    return out
+
+
+def _tilde(path: str) -> str:
+    home = str(Path.home())
+    return "~" + path[len(home):] if path.startswith(home + os.sep) else path
+
+
+def cmd_sweep(args):
+    """Look for vault values written down in plain text on this computer.
+
+        envkeep sweep                 agent transcripts and shell history
+        envkeep sweep ~/code          …and every .env file under ~/code
+
+    Prints which secrets were found and where — never a value.
+    """
+    cfg = require_config()
+    if cfg.get("bundle"):
+        die("sweep runs on the machine that holds the vault.")
+    show = sys.stderr.isatty() and not args.json
+    started = time.time()
+
+    def progress(out):
+        if show:
+            print(f"\r  {out['files']:,} files, {out['bytes'] / 1e9:.1f} GB…",
+                  end="", file=sys.stderr, flush=True)
+
+    r = sweep(cfg, args.folders, agents=not args.no_agents, progress=progress)
+    if show:
+        print("\r" + " " * 40 + "\r", end="", file=sys.stderr)
+    current = {k: v for k, v in r["hits"].items() if k[1] != "an earlier value"}
+    earlier = {k[0] for k in r["hits"] if k[1] == "an earlier value"}
+    log_access(cfg, "sweep", f"{len({k[0] for k in current})} secret(s) found in "
+                             f"{r['files']} file(s)")
+    if args.json:
+        print(json.dumps({
+            "files": r["files"], "bytes": r["bytes"],
+            "found": [{"name": name, "what": kind,
+                       "places": {place: len(paths) for place, paths in places.items()},
+                       "files": sorted({_tilde(p) for ps in places.values() for p in ps})}
+                      for (name, kind), places in sorted(current.items())],
+            "earlier_values_found": sorted(earlier)}, indent=2))
+        sys.exit(1 if current else 0)
+
+    print(f"Read {r['files']:,} files ({r['bytes'] / 1e9:.2f} GB) in "
+          f"{time.time() - started:.0f}s: "
+          + ", ".join(x for x in (
+              "" if args.no_agents else "agent transcripts, shell history",
+              f"{r['env_files']} .env file(s)" if args.folders else "") if x) + ".")
+    if not args.folders:
+        info("  No folder was given, so .env files were not looked for. "
+             "`envkeep sweep ~/code` includes them.")
+    if not current:
+        print("✓ No current vault value is written down in any of them.")
+    else:
+        # the places a person would want to act on first come first
+        def weight(item):
+            places = item[1]
+            return (".env file" not in places, "shell history" not in places, item[0][0])
+        for (name, kind), places in sorted(current.items(), key=weight):
+            where = ", ".join(f"{place} ({len(paths)})" if len(paths) > 1 else place
+                              for place, paths in sorted(places.items()))
+            print(f"{name}\t {kind}\t {where}")
+            if args.files:
+                for place, paths in sorted(places.items()):
+                    for path in sorted(paths)[:args.files]:
+                        print(f"    {_tilde(path)}")
+                    if len(paths) > args.files:
+                        print(f"    … and {len(paths) - args.files} more in {place}")
+        names = {k[0] for k in current}
+        hist = {k[0] for k, v in current.items() if "shell history" in v}
+        envs = {k[0] for k, v in current.items() if ".env file" in v}
+        print(f"\n✗ {len(names)} secret(s) are written down in plain text outside the vault.")
+        if envs:
+            print(f"  {len(envs)} in .env files: delete the files and use "
+                  f"`envkeep run PROJECT -- COMMAND` instead.")
+        if hist:
+            print(f"  {len(hist)} in shell history: someone typed or pasted the value. "
+                  f"Remove those lines.")
+        agent = names - hist - envs
+        if agent:
+            print(f"  {len(agent)} only in agent transcripts: an agent printed the value "
+                  f"(`envkeep get`). The transcript stays on this disk and was sent to "
+                  f"that agent's provider. `envkeep run` and the MCP server avoid this.")
+        print("  Rotate the ones that matter most first; `--files 3` shows where each one is.")
+    if earlier:
+        print(f"  ({len(earlier)} secret(s) also have an earlier, already replaced value "
+              f"written down. Nothing to do if the old value was revoked.)")
+    sys.exit(1 if current else 0)
+# --------------------------------------------------------------------------- #
+# Recovery: a new computer, the backup, and the passphrase
+# --------------------------------------------------------------------------- #
+
+def adopt_snapshot(cfg: dict, src: Path, vdir: Path) -> dict:
+    """Put a restored snapshot in place as this machine's vault and key."""
+    vault = src / "vault.age"
+    if not vault.is_file() or not vault.read_bytes().startswith(_AGE_HEADERS):
+        raise ValueError(f"{src} holds no vault.age")
+    key = src / "identity.enc"
+    has_key = key.is_file() and key.read_bytes().startswith(_AGE_HEADERS)
+    vdir.mkdir(parents=True, exist_ok=True)
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_DIR.chmod(0o700)
+    shutil.copyfile(vault, vdir / "vault.age")
+    if (src / "recipients.txt").is_file():
+        shutil.copyfile(src / "recipients.txt", vdir / "recipients.txt")
+    if has_key:
+        shutil.copyfile(key, ENC_IDENTITY)
+        ENC_IDENTITY.chmod(0o600)
+        cfg["key_protected"] = True
+    cfg["vault_dir"] = str(vdir)
+    cfg.setdefault("auto_git", True)
+    save_config(cfg)
+    gi = vdir / ".gitignore"
+    if not gi.exists():
+        gi.write_text("# never commit private keys or plaintext\n"
+                      "identity.txt\n*.tmp\n.env\n*.plaintext\n")
+    if shutil.which("git") and not is_git_repo(cfg):
+        git(cfg, "init", "-q")
+        git(cfg, "add", "vault.age", "recipients.txt", ".gitignore")
+        git(cfg, "commit", "-q", "-m", "recovered from backup")
+    return {"key": has_key}
+
+
+def cmd_recover(args):
+    """Set this computer up from the offsite backup.
+
+        envkeep recover --wrangler --bucket NAME
+        envkeep recover --account ID --bucket NAME --key-id ID   (secret on stdin)
+        envkeep recover --from FOLDER        a snapshot that is already here
+
+    For a machine with no vault yet. It downloads the newest snapshot, checks
+    every file against its checksum, and puts the vault and the encrypted key
+    in place. The passphrase is then the only thing still needed.
+    """
+    need("age")
+    cfg = load_config()
+    vdir = Path(args.vault_dir or cfg.get("vault_dir") or "~/env-secrets-vault").expanduser()
+    if (vdir / "vault.age").exists():
+        die(f"there is already a vault at {vdir}. `recover` is for a computer that has "
+            f"none; to look inside a snapshot use `envkeep backup restore --to DIR`.")
+    if ENC_IDENTITY.exists() or IDENTITY_FILE.exists():
+        die(f"there is already a key in {CONFIG_DIR}. Move it away first if this "
+            f"computer should take the key from the backup.")
+    tmp = None
+    try:
+        if args.source:
+            src, snap = Path(args.source).expanduser(), None
+            if not src.is_dir():
+                die(f"no such folder: {src}")
+        else:
+            if not args.bucket:
+                die("say where the backup is: --wrangler --bucket NAME, or --account ID "
+                    "--bucket NAME --key-id ID, or --from FOLDER.")
+            if args.wrangler:
+                _backup_cli(backup_configure, cfg, bucket=args.bucket, key_id="",
+                            secret=None, prefix=args.prefix, with_key=True, wrangler=True)
+            else:
+                if not args.key_id:
+                    die("give --key-id (an R2 access key ID), or use --wrangler.")
+                secret = None
+                if not os.environ.get("ENVKEEP_BACKUP_SECRET"):
+                    secret = read_secret_value(
+                        "recover", "the bucket's secret access key",
+                        "printf '%s' \"$R2_SECRET\" | envkeep recover --account … "
+                        "--bucket … --key-id …", None,
+                        None if sys.stdin.isatty() else sys.stdin.read())
+                _backup_cli(backup_configure, cfg, account=args.account or "",
+                            bucket=args.bucket, key_id=args.key_id, secret=secret,
+                            prefix=args.prefix, endpoint=args.endpoint or "", with_key=True)
+            tmp = Path(tempfile.mkdtemp(prefix="envkeep-recover-"))
+            src = tmp / "snapshot"
+            snap = _backup_cli(backup_restore, cfg, src, args.snapshot)
+        try:
+            r = adopt_snapshot(cfg, src, vdir)
+        except ValueError as e:
+            die(str(e))
+    finally:
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+    log_access(cfg, "recover", snap["id"] if snap else "from a folder")
+    print(f"✓ Vault restored to {vdir}"
+          + (f" from snapshot {snap['id']} (every file matched its checksum)." if snap else "."))
+    if r["key"]:
+        print(f"✓ Your encrypted key is in {CONFIG_DIR}.")
+        print("  Next, in a terminal:  envkeep unlock --remember   (asks for your passphrase)")
+        print("  Then:                 envkeep doctor")
+    else:
+        print("✗ The snapshot holds no key, so the vault cannot be opened yet.")
+        print(f"  Copy your key file to {ENC_IDENTITY} (passphrase-protected) or")
+        print(f"  {IDENTITY_FILE} (unprotected), then run `envkeep doctor`.")
+        sys.exit(1)
+
+
+SHEET_HTML = r"""<!doctype html>
+<html lang="en"><meta charset="utf-8">
+<title>Envkeep recovery sheet</title>
+<style>
+  @page { margin: 18mm }
+  body { font: 11.5pt/1.5 Charter, "Iowan Old Style", Georgia, serif; color: #000;
+         max-width: 170mm; margin: 12mm auto; }
+  h1 { font-size: 22pt; margin: 0 0 2mm }
+  h2 { font-size: 13pt; margin: 9mm 0 2mm; border-bottom: 1px solid #000; padding-bottom: 1mm }
+  p, li { margin: 0 0 2mm }
+  code, pre { font: 10pt/1.45 Menlo, Consolas, monospace }
+  pre { margin: 1mm 0 3mm; padding: 2.5mm 3mm; border: 1px solid #999; white-space: pre-wrap;
+        word-break: break-all }
+  table { border-collapse: collapse; width: 100% }
+  td { padding: 1mm 3mm 1mm 0; vertical-align: top }
+  td:first-child { width: 42mm; color: #444 }
+  .write { border-bottom: 1px solid #000; height: 11mm; margin: 2mm 0 4mm }
+  .warn { border: 2px solid #000; padding: 3mm 4mm; margin: 4mm 0 }
+  .small { font-size: 9.5pt; color: #444 }
+  @media screen { body { padding: 0 6mm } }
+</style>
+<h1>Envkeep recovery sheet</h1>
+<p class="small">Made __MADE__ on __HOST__. Print it, keep the paper somewhere that is not
+this computer, then delete the file. It holds no secret and no key.</p>
+__WARNINGS__
+<h2>What you need</h2>
+<ol>
+  <li>Your passphrase. Without it nothing below works, and nobody can reset it.</li>
+  <li>__ACCESS__</li>
+  <li>A Mac with a terminal.</li>
+</ol>
+<p>Passphrase, in your handwriting (or write where it is kept):</p>
+<div class="write"></div>
+
+<h2>Where the backup is</h2>
+<table>__WHERE__</table>
+
+<h2>On the new computer</h2>
+<ol>
+__STEPS__
+</ol>
+<p class="small">The download is checked file by file. The vault and the key in the backup are
+encrypted; only the passphrase opens them.</p>
+
+<h2>If the bucket cannot be reached</h2>
+<p>Any copy of the vault folder (<code>vault.age</code>, <code>recipients.txt</code>) together
+with the encrypted key (<code>identity.enc</code>) is enough: put the three files in one folder
+and run <code>envkeep recover --from FOLDER</code>. A Time Machine backup of
+<code>__VAULT__</code> and <code>__CONFIG__</code> has them.</p>
+
+<h2>Who can open the vault</h2>
+<table>__RECIPIENTS__</table>
+</html>
+"""
+
+
+def recovery_sheet(cfg: dict) -> str:
+    import html
+    import socket
+    e = html.escape
+    b = cfg.get("backup") or {}
+    ready = _backup_ready(b)
+    st = backup_status(cfg)
+    warnings, where = [], []
+    if not ready:
+        warnings.append("No offsite backup is set up. If this computer is lost, the vault "
+                        "is lost with it. Run <code>envkeep backup setup --help</code>, then "
+                        "make this sheet again.")
+    elif not key_protected(cfg):
+        warnings.append("Your key has no passphrase, so it is never uploaded: the backup "
+                        "holds the vault but not the key that opens it. Run "
+                        "<code>envkeep protect-key</code>, then make this sheet again.")
+    elif not b.get("with_key"):
+        warnings.append("The backup does not include your encrypted key. Keep a copy of "
+                        f"<code>{e(str(ENC_IDENTITY))}</code> somewhere else, or run "
+                        "<code>envkeep backup --with-key</code>.")
+    if ready and not st["last"]:
+        warnings.append("No snapshot has been uploaded yet. Run <code>envkeep backup</code>.")
+    if ready and st["error"]:
+        warnings.append("The last backup failed: " + e(st["error"]))
+    prefix = b.get("prefix", "")
+    if ready:
+        wr = b.get("transport") == "wrangler"
+        where += [("Bucket", f"<code>{e(b['bucket'])}</code>"),
+                  ("Folder in it", f"<code>{e(prefix or '(none)')}</code>"),
+                  ("Reached through", "Cloudflare R2, with wrangler's login" if wr
+                   else f"<code>{e(b.get('endpoint', ''))}</code>, access key ID "
+                        f"<code>{e(b.get('key_id', ''))}</code>"),
+                  ("Newest snapshot", e(st["last_id"] or "none yet")
+                   + (f", checked {e(st['verified'][:10])}" if st["verified"] else
+                      ", never test-restored")),
+                  ("Key in the backup", "yes, passphrase-encrypted"
+                   if b.get("with_key") and key_protected(cfg) else "no"),
+                  ("Snapshots kept", str(st["keep"]))]
+        access = ("A login to the Cloudflare account that owns the bucket."
+                  if wr else "The bucket's secret access key (it is in this Mac's "
+                             "Keychain; keep a copy with your passwords).")
+        cmd = "envkeep recover --wrangler" if wr else "envkeep recover"
+        if not wr:
+            acct = re.match(r"https://([0-9a-f]+)\.r2\.cloudflarestorage\.com$",
+                            b.get("endpoint", ""))
+            cmd += (f" --account {acct.group(1)}" if acct
+                    else f" --endpoint {shlex.quote(b.get('endpoint', ''))}")
+            cmd += f" --key-id {shlex.quote(b.get('key_id', ''))}"
+        cmd += f" --bucket {shlex.quote(b['bucket'])}"
+        if prefix != "envkeep/":
+            cmd += f" --prefix {shlex.quote(prefix)}"
+        steps = ["Install age: <code>brew install age</code>",
+                 "Install envkeep: <code>brew install jackofshadowz/tap/envkeep</code>"
+                 " (or see github.com/jackofshadowz/envkeep)"]
+        if wr:
+            steps.append("Sign in to Cloudflare: <code>npx wrangler login</code>")
+        steps += [f"Fetch the vault and the key:<pre>{e(cmd)}</pre>"
+                  + ("" if wr else "It asks for the bucket's secret access key."),
+                  "Unlock with the passphrase: <code>envkeep unlock --remember</code>",
+                  "Check everything: <code>envkeep doctor</code>"]
+    else:
+        where.append(("Backup", "not set up"))
+        access = "A copy of the vault folder and of your key file (see below)."
+        steps = ["Install age: <code>brew install age</code>",
+                 "Install envkeep: <code>brew install jackofshadowz/tap/envkeep</code>",
+                 "Put vault.age, recipients.txt and identity.enc in one folder, then "
+                 "<code>envkeep recover --from FOLDER</code>",
+                 "Unlock with the passphrase: <code>envkeep unlock --remember</code>"]
+    recips = read_members(cfg)
+    rows = "".join(f"<tr><td>{e(r['alias'] or 'unnamed')}</td><td><code>{e(r['key'])}</code>"
+                   f"</td></tr>" for r in recips) or "<tr><td>nobody listed</td><td></td></tr>"
+    out = SHEET_HTML
+    for mark, text in (
+            ("__MADE__", e(now_iso()[:16].replace("T", " "))),
+            ("__HOST__", e(socket.gethostname())),
+            ("__WARNINGS__", "".join(f'<p class="warn">{w}</p>' for w in warnings)),
+            ("__ACCESS__", access),
+            ("__WHERE__", "".join(f"<tr><td>{k}</td><td>{v}</td></tr>" for k, v in where)),
+            ("__STEPS__", "".join(f"  <li>{s}</li>\n" for s in steps)),
+            ("__VAULT__", e(_tilde(str(vault_dir(cfg))))),
+            ("__CONFIG__", e(_tilde(str(CONFIG_DIR)))),
+            ("__RECIPIENTS__", rows)):
+        out = out.replace(mark, text)
+    return out, warnings
+
+
+def cmd_recovery_sheet(args):
+    """Write a page to print: how to get the vault back on a new computer."""
+    cfg = require_config()
+    if cfg.get("bundle"):
+        die("the recovery sheet is made on the machine that holds the vault.")
+    page, warnings = recovery_sheet(cfg)
+    out = Path(args.output).expanduser()
+    out.write_text(page)
+    out.chmod(0o600)
+    cfg["recovery_sheet"] = now_iso()
+    save_config(cfg)
+    log_access(cfg, "recovery-sheet")
+    print(f"✓ Wrote {out}")
+    print("  Open it, print it, write your passphrase on the paper (or where it is kept),")
+    print("  and delete the file. It holds no secret and no key.")
+    for w in warnings:
+        info("  ! " + re.sub(r"<[^>]+>", "", w))
+    if args.open:
+        webbrowser.open(out.as_uri())
 # --------------------------------------------------------------------------- #
 # The app's local server
 # --------------------------------------------------------------------------- #
@@ -5912,6 +6714,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_ping)
 
     s = sub.add_parser("doctor", help="check the setup for anything broken")
+    s.add_argument("--json", action="store_true", help="machine-readable output")
     s.set_defaults(func=cmd_doctor)
 
     s = sub.add_parser("lock", help="purge decrypted secrets / re-lock the key")
@@ -6039,6 +6842,32 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("count", type=int)
     b.set_defaults(func=cmd_backup_config)
 
+    s = sub.add_parser(
+        "recover", help="set up a new computer from the offsite backup",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="  envkeep recover --wrangler --bucket NAME\n"
+               "  envkeep recover --account ID --bucket NAME --key-id ID\n"
+               "  envkeep recover --from FOLDER     a snapshot that is already here\n"
+               "for a computer with no vault yet. Afterwards: envkeep unlock --remember\n")
+    s.add_argument("--from", dest="source", metavar="FOLDER",
+                   help="a folder holding vault.age, recipients.txt and identity.enc")
+    s.add_argument("--wrangler", action="store_true", help="go through wrangler's login")
+    s.add_argument("--bucket")
+    s.add_argument("--account", help="Cloudflare account ID")
+    s.add_argument("--key-id", help="R2 access key ID (its secret is read from stdin)")
+    s.add_argument("--prefix", default="envkeep/", help="folder inside the bucket")
+    s.add_argument("--endpoint", help="S3 endpoint, for a bucket that is not on R2")
+    s.add_argument("--snapshot", help="snapshot id (default: the latest)")
+    s.add_argument("--vault-dir", metavar="DIR", help="where the vault goes "
+                                                      "(default ~/env-secrets-vault)")
+    s.set_defaults(func=cmd_recover)
+
+    s = sub.add_parser("recovery-sheet",
+                       help="write a page to print: how to get the vault back")
+    s.add_argument("-o", "--output", metavar="FILE", default="~/envkeep-recovery-sheet.html")
+    s.add_argument("--open", action="store_true", help="open it in the browser")
+    s.set_defaults(func=cmd_recovery_sheet)
+
     s = sub.add_parser("mv", help="rename a secret or move it to another project")
     s.add_argument("old", metavar="NAME")
     s.add_argument("new", metavar="NEW_NAME")
@@ -6096,6 +6925,26 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("name")
     m.add_argument("-o", "--output", metavar="FILE")
     m.set_defaults(func=cmd_machine_export)
+    m = msub.add_parser(
+        "url", help="where machines fetch their bundles from",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="every backup uploads each machine's bundle to the bucket as\n"
+               "  <prefix>machines/<40 hex characters>.age\n"
+               "the name comes from the machine's key, so only that machine can\n"
+               "work it out, and the file is ciphertext only its key opens.\n"
+               "Serve that folder over https (workers/bundles/ in the envkeep repo\n"
+               "is a Cloudflare Worker that does exactly this), then:\n"
+               "  envkeep machine url https://bundles.example.workers.dev\n"
+               "and on the machine:\n"
+               "  ENVKEEP_BUNDLE=https://bundles.example.workers.dev \\\n"
+               "  ENVKEEP_MACHINE_KEY=… envkeep run my-app -- npm test\n")
+    m.add_argument("url", nargs="?", help="https address, or `off`")
+    m.set_defaults(func=cmd_machine_url)
+
+    s = sub.add_parser("pull", help="on a machine: download its bundle to a file")
+    s.add_argument("url", nargs="?", help="where bundles are published (default: ENVKEEP_BUNDLE)")
+    s.add_argument("-o", "--output", metavar="FILE", default="envkeep-bundle.age")
+    s.set_defaults(func=cmd_pull)
 
     s = sub.add_parser(
         "mcp", help="serve the vault to an agent over MCP (no tool returns a value)",
@@ -6123,6 +6972,23 @@ def build_parser() -> argparse.ArgumentParser:
                    help="add a git pre-commit hook that runs `scan --staged`")
     s.add_argument("--hook", action="store_true", help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_scan)
+
+    s = sub.add_parser(
+        "sweep", help="find vault values written down in transcripts, history or .env files",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="  envkeep sweep               agent transcripts and shell history\n"
+               "  envkeep sweep ~/code        …and every .env file under ~/code\n"
+               "  envkeep sweep --files 3     also list up to 3 files per secret\n"
+               "prints the secret's name and where it was found — never a value.\n"
+               "values shorter than 8 characters are not looked for.\n"
+               "exit status 1 when something is found.\n")
+    s.add_argument("folders", nargs="*", metavar="FOLDER", help="look for .env files here too")
+    s.add_argument("--no-agents", action="store_true",
+                   help="skip agent transcripts and shell history")
+    s.add_argument("--files", type=int, nargs="?", const=3, default=0, metavar="N",
+                   help="list up to N files for each secret (default 3)")
+    s.add_argument("--json", action="store_true", help="machine-readable output")
+    s.set_defaults(func=cmd_sweep)
 
     s = sub.add_parser(
         "run", help="run a command with a project's secrets in its environment",

@@ -391,52 +391,88 @@ def cmd_ping(args):
     sys.exit(1 if blockers else 0)
 
 
-def cmd_doctor(args):
-    """Check every part of the setup that can silently break, in one pass."""
+def _age_of(stamp: str):
+    """Days since an ISO timestamp, or None."""
+    try:
+        then = datetime.fromisoformat(stamp)
+    except (TypeError, ValueError):
+        return None
+    if then.tzinfo is None:
+        then = then.astimezone()
+    return (datetime.now().astimezone() - then).total_seconds() / 86400
+
+
+def doctor(cfg_only: bool = False) -> dict:
+    """Check every part of the setup that can silently break, in one pass.
+    -> {"ok": [...], "warn": [...], "bad": [...]}"""
     ok, warn, bad = [], [], []
+    out = {"ok": ok, "warn": warn, "bad": bad}
 
     def check(cond, good, problem, fatal=True):
         (ok if cond else (bad if fatal else warn)).append(good if cond else problem)
 
-    for tool in ("age", "git"):
+    for tool in ("age", "age-keygen", "git"):
         check(shutil.which(tool) is not None, f"{tool} found",
               f"{tool} is not on PATH", fatal=(tool != "git"))
+    if shutil.which("age"):
+        v = subprocess.run(["age", "--version"], capture_output=True, text=True).stdout.strip()
+        m = re.search(r"(\d+)\.(\d+)", v)
+        if m:
+            check((int(m.group(1)), int(m.group(2))) >= (1, 1), f"age {v.lstrip('v')}",
+                  f"age {v} is old — `brew upgrade age` (1.1 or newer)", fatal=False)
 
     cfg = load_config()
     check(bool(cfg.get("vault_dir")), "config present",
-          "no config — run `envkeep init`")
+          "no config — run `envkeep init`, or `envkeep recover` to restore from a backup")
     if not cfg.get("vault_dir"):
-        report_doctor(ok, warn, bad)
-        return
+        return out
 
     vd, vf = vault_dir(cfg), vault_file(cfg)
     check(vd.exists(), f"vault dir {vd}", f"vault dir missing: {vd}")
     check(vf.exists(), "vault.age present", f"no vault.age in {vd}")
 
+    mode = CONFIG_DIR.stat().st_mode & 0o777
+    check(mode & 0o077 == 0, "config folder is private",
+          f"{CONFIG_DIR} is readable by other users (mode {mode:o}) — run: "
+          f"chmod 700 {CONFIG_DIR}", fatal=False)
     idf = ENC_IDENTITY if key_protected(cfg) else IDENTITY_FILE
     check(idf.exists(), f"identity {idf.name}", f"identity missing: {idf}")
-    if idf.exists():
-        mode = idf.stat().st_mode & 0o777
-        check(mode == 0o600, "identity permissions are 0600",
-              f"identity is mode {mode:o}, expected 600 — run: chmod 600 {idf}",
-              fatal=False)
+    for f in (idf, SESSION_ID, CONFIG_FILE):
+        if f.exists():
+            mode = f.stat().st_mode & 0o777
+            check(mode & 0o077 == 0, f"{f.name} permissions are private",
+                  f"{f.name} is mode {mode:o}, expected 600 — run: chmod 600 {f}",
+                  fatal=False)
+    if key_protected(cfg) and IDENTITY_FILE.exists():
+        warn.append(f"an unprotected copy of your key is still at {IDENTITY_FILE} — "
+                    f"delete it; the passphrase protects nothing while it is there")
 
+    # -- will an agent get an answer without a person?
+    if not key_protected(cfg):
+        warn.append("the key has no passphrase: anything that can read your files can "
+                    "read the vault, and the key is never backed up — `envkeep protect-key`")
+    elif MANUAL_LOCK.exists():
+        warn.append("locked on purpose: agents get no secrets until someone runs "
+                    "`envkeep unlock`")
+    elif auto_unlock_on(cfg):
+        if HAVE_KEYCHAIN and not kc_get("passphrase", UNLOCK_KC_SERVICE):
+            warn.append("unlocking by itself is on, but the passphrase is not in the "
+                        "Keychain — run `envkeep unlock --remember` again")
+        else:
+            ok.append("unlocks by itself (agents are never asked for the passphrase)")
+    else:
+        warn.append("agents are blocked whenever the key is locked — "
+                    "`envkeep unlock --remember` lets it open by itself")
+
+    data = None
     try:
         pub = age_pubkey()
         recips = read_recipients(cfg)
         check(bool(recips), f"{len(recips)} recipient(s)", "recipients.txt is empty")
         check(pub in recips, "your key is a recipient",
               "YOUR KEY IS NOT A RECIPIENT — the next write would lock you out")
-    except Locked:
-        warn.append("key is passphrase-locked — run `envkeep unlock` for a full check")
-        report_doctor(ok, warn, bad)
-        return
-    except SystemExit:
-        bad.append("could not read your public key from the identity file")
-
-    try:
         data = decrypt_vault(cfg)
-        check(True, f"vault decrypts ({len(data['secrets'])} secrets)", "")
+        ok.append(f"vault decrypts ({len(data['secrets'])} secrets)")
         dupes = {}
         for n in data["secrets"]:
             dupes.setdefault(norm_name(n), []).append(n)
@@ -445,9 +481,20 @@ def cmd_doctor(args):
               "names that differ only by case/separator: "
               + "; ".join(", ".join(c) for c in clashes), fatal=False)
     except Locked:
-        warn.append("key is locked — skipped the decrypt check")
-    except SystemExit:
-        bad.append("vault does NOT decrypt with your key")
+        warn.append("key is passphrase-locked — run `envkeep unlock` for a full check")
+    except SystemExit as e:
+        bad.append(str(getattr(e, "msg", "")) or "the vault does NOT decrypt with your key")
+
+    if data is not None:
+        due = [n for n, e in data["secrets"].items()
+               if rotation_due(e) and days_until(rotation_due(e)) < 0]
+        if due:
+            warn.append(f"{len(due)} secret(s) are overdue for rotation — `envkeep due`")
+        for name, m in sorted((data.get("machines") or {}).items()):
+            check((machines_dir(cfg) / f"{name}.age").is_file(),
+                  f"machine '{name}' has its bundle",
+                  f"machine '{name}' has no bundle — any `envkeep set` rewrites it",
+                  fatal=False)
 
     if cache_enabled(cfg):
         check(cache_fresh(cfg), "Keychain cache matches the vault",
@@ -456,11 +503,14 @@ def cmd_doctor(args):
     else:
         ok.append("cache off (decrypt-on-demand)")
 
+    # -- copies of the vault somewhere else
+    remote = False
     if is_git_repo(cfg):
         up = git_upstream(cfg)
         if up is None:
             ok.append("vault git repo (local only, no remote)")
         else:
+            remote = True
             r = git(cfg, "rev-list", "--left-right", "--count", "@{u}...HEAD")
             behind, ahead = (r.stdout.split() + ["?", "?"])[:2] if r.returncode == 0 \
                 else ("?", "?")
@@ -472,8 +522,58 @@ def cmd_doctor(args):
         st = git(cfg, "status", "--porcelain")
         check(not st.stdout.strip(), "vault repo is clean",
               "vault repo has uncommitted changes", fatal=False)
+        sync = read_state(SYNC_STATE)
+        if sync and not sync.get("ok", True):
+            warn.append(f"the last sync failed: {sync.get('error', '?')}")
     else:
         ok.append("vault dir is not a git repo (no sync)")
+
+    bs = backup_status(cfg)
+    if not bs["configured"]:
+        (warn if not remote else ok).append(
+            "no offsite backup" + ("" if remote else
+                                   ": this computer holds the only copy of the vault — "
+                                   "`envkeep backup setup --help`"))
+    else:
+        if bs["error"]:
+            bad.append(f"the last backup failed: {bs['error']}")
+        age = _age_of(bs["last"])
+        changed = _age_of(datetime.fromtimestamp(vf.stat().st_mtime).astimezone().isoformat()) \
+            if vf.exists() else None
+        if age is None:
+            warn.append("no snapshot has been uploaded yet — run `envkeep backup`")
+        elif changed is not None and age - changed > 1 / 24:
+            # the vault changed more than an hour after the newest snapshot
+            warn.append(f"the newest snapshot ({bs['last_id']}) is older than the vault — "
+                        + ("run `envkeep backup`" if bs["auto"] else
+                           "automatic backup is off; run `envkeep backup`"))
+        else:
+            ok.append(f"backed up to {bs['bucket']} (snapshot {bs['last_id']})")
+        checked = _age_of(bs["verified"])
+        check(checked is not None and checked <= 2 * VERIFY_EVERY_DAYS,
+              f"backup test-restored {bs['verified'][:10]}",
+              "the backup has " + ("never been test-restored" if checked is None else
+                                   f"not been test-restored for {checked:.0f} days")
+              + " — run `envkeep backup verify`", fatal=False)
+        check(bs["with_key"] and bs["key_protected"], "the backup includes your encrypted key",
+              "the backup does not include your key: a restored vault cannot be opened "
+              "without another copy of it — `envkeep backup --with-key`", fatal=False)
+    sheet = _age_of(cfg.get("recovery_sheet", ""))
+    check(sheet is not None, f"recovery sheet made {cfg.get('recovery_sheet', '')[:10]}",
+          "no recovery sheet — `envkeep recovery-sheet` writes one to print", fatal=False)
+
+    # -- the Mac app, when it is installed
+    plist = Path("/Applications/Envkeep.app/Contents/Info.plist")
+    if plist.is_file():
+        try:
+            import plistlib
+            app = str(plistlib.loads(plist.read_bytes()).get("CFBundleShortVersionString", ""))
+        except Exception:
+            app = ""
+        mine = ".".join(__version__.split(".")[:2])
+        check(app.startswith(mine), f"Envkeep.app {app}",
+              f"Envkeep.app is {app or 'an unknown version'} and this CLI is "
+              f"{__version__} — rebuild it with ./build-app.sh", fatal=False)
 
     try:
         ACCESS_LOG.parent.mkdir(parents=True, exist_ok=True)
@@ -482,8 +582,16 @@ def cmd_doctor(args):
         ok.append("access log writable")
     except OSError as e:
         warn.append(f"access log not writable: {e}")
+    return out
 
-    report_doctor(ok, warn, bad)
+
+def cmd_doctor(args):
+    r = doctor()
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": not r["bad"], "version": __version__, "passed": r["ok"],
+                          "warnings": r["warn"], "problems": r["bad"]}, indent=2))
+        sys.exit(1 if r["bad"] else 0)
+    report_doctor(r["ok"], r["warn"], r["bad"])
 
 
 def report_doctor(ok, warn, bad):
@@ -1203,32 +1311,40 @@ def _plain_url(v: str) -> bool:
     return bool(m) and "@" not in m.group(1) and not m.group(3)
 
 
-def scan_needles(data: dict) -> list:
-    """[(bytes, description)] for everything in the vault worth looking for,
-    longest first. Descriptions name the secret; they never contain a value."""
+def vault_strings(data: dict) -> list:
+    """[(bytes, secret name, kind)] for everything in the vault worth looking
+    for. kind is "the value", "an earlier value" or "the K field", with
+    "part of " in front for one line of a multi-line value."""
     found = {}
 
-    def add(value: str, what: str):
+    def add(value: str, name: str, kind: str):
         value = value.strip()
         if len(value) < 8 or _plain_url(value):
             return
-        found.setdefault(value.encode(), what)
+        found.setdefault(value.encode(), (name, kind))
         if "\n" in value:                    # a PEM pasted line by line
             for line in value.splitlines():
                 line = line.strip()
                 if len(line) >= 24 and not line.startswith("-----"):
-                    found.setdefault(line.encode(), f"part of {what}")
+                    found.setdefault(line.encode(), (name, "part of " + kind))
 
     for name, entry in sorted(data["secrets"].items()):
-        add(secret_value(entry), f"the value of {name}")
+        add(secret_value(entry), name, "the value")
         for k, v in secret_fields(entry).items():
             # fields are often not secret at all (a username, a dashboard URL)
             if SECRET_FIELD.search(k) or (len(v) >= 20 and not re.search(r"\s", v)
                                          and re.search(r"\d", v) and re.search(r"[A-Za-z]", v)):
-                add(v, f"the {k} field of {name}")
+                add(v, name, f"the {k} field")
         for h in secret_history(entry):
-            add(h["value"], f"an earlier value of {name}")
-    return sorted(found.items(), key=lambda kv: -len(kv[0]))
+            add(h["value"], name, "an earlier value")
+    return [(needle, name, kind) for needle, (name, kind) in found.items()]
+
+
+def scan_needles(data: dict) -> list:
+    """[(bytes, description)], longest first. Descriptions name the secret;
+    they never contain a value."""
+    return sorted(((needle, f"{kind} of {name}") for needle, name, kind in vault_strings(data)),
+                  key=lambda kv: -len(kv[0]))
 
 
 def scan_blob(blob: bytes, needles: list) -> list:

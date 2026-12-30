@@ -1584,5 +1584,342 @@ class BackupVerify(Backup):
         self.assertTrue(r["verified"])
 
 
+
+class Sweep(Case):
+    """Where have vault values been written down outside the vault?"""
+
+    def setUp(self):
+        super().setUp()
+        self.m = self.machine().init()
+        self.home = self.tmp / "home"
+        self.m.env["HOME"] = str(self.home)
+        (self.home / ".claude" / "projects" / "p").mkdir(parents=True)
+        self.m.set("app/STRIPE", "sk_live_abcDEF1234567890xyz")
+        self.m.set("app/QUOTED", 'pw "q" \\ back 99')
+        self.m.set("app/SAFE", "never-written-down-1")
+        self.m.set("app/OLD", "first-value-000")
+        self.m.set("app/OLD", "second-value-111")
+
+    def test_finds_values_in_transcripts_history_and_env_files(self):
+        transcript = self.home / ".claude" / "projects" / "p" / "t.jsonl"
+        transcript.write_text(json.dumps(
+            {"output": 'got sk_live_abcDEF1234567890xyz and pw "q" \\ back 99 first-value-000'}) + "\n")
+        (self.home / ".zsh_history").write_text(": 1:0;export K=sk_live_abcDEF1234567890xyz\n")
+        code = self.tmp / "code" / "proj"
+        code.mkdir(parents=True)
+        (code / ".env").write_text("OLD=second-value-111\n")
+        (code / "notes.txt").write_text("never-written-down-1\n")     # not a .env file
+        r = self.m.run("sweep", str(self.tmp / "code"), "--json")
+        self.assertEqual(r.returncode, 1, r.stderr)
+        out = json.loads(r.stdout)
+        found = {f["name"]: f["places"] for f in out["found"]}
+        self.assertEqual(sorted(found), ["app/OLD", "app/QUOTED", "app/STRIPE"])
+        self.assertEqual(sorted(found["app/STRIPE"]),
+                         ["claude transcripts and files", "shell history"])
+        self.assertEqual(list(found["app/OLD"]), [".env file"])
+        # a value JSON had to escape is still recognised inside the transcript
+        self.assertIn("claude transcripts and files", found["app/QUOTED"])
+        self.assertEqual(out["earlier_values_found"], ["app/OLD"])
+        text = self.m.run("sweep", str(self.tmp / "code"), "--files")
+        for value in ("sk_live_abcDEF1234567890xyz", "second-value-111", "first-value-000"):
+            self.assertNotIn(value, r.stdout + r.stderr + text.stdout + text.stderr)
+        self.assertIn("t.jsonl", text.stdout)
+
+    def test_a_clean_computer_passes(self):
+        (self.home / ".zsh_history").write_text("ls -la\nenvkeep run app -- npm test\n")
+        r = self.m.run("sweep")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("No current vault value", r.stdout)
+
+    def test_a_value_split_across_two_reads_is_still_found(self):
+        mod = load_envkeep_module()
+        needle = b"sk_live_abcDEF1234567890xyz"
+        big = self.tmp / "big.log"
+        with open(big, "wb") as fh:
+            fh.write(b"x" * (mod.SWEEP_CHUNK - 10))
+            fh.write(needle)                      # straddles the first chunk boundary
+            fh.write(b"y" * 1000)
+        finder = mod.ManyFinder([b"another-needle-entirely", needle], b"xxxxyyyy")
+        found = set()
+        finder.search_file(big, found)
+        self.assertEqual(found, {1})
+
+    def test_overlapping_and_neighbouring_values_are_all_found(self):
+        mod = load_envkeep_module()
+        needles = [b"abcdefgh12345678", b"defgh12345678XYZ", b"12345678", b"zzzzzzzzzz"]
+        finder = mod.ManyFinder(needles, b"")
+        found = set()
+        finder.search(b"..abcdefgh12345678XYZ..", found)
+        self.assertEqual(found, {0, 1, 2})
+
+
+class Recovery(Case):
+    """A new computer, the bucket and the passphrase are enough."""
+
+    def setUp(self):
+        super().setUp()
+        self.mod = load_envkeep_module()
+        self.bucket = FakeBucket(self.mod.sigv4)
+        self.addCleanup(self.bucket.stop)
+        self.m = self.machine().init()
+        self.m.env["ENVKEEP_BACKUP_SECRET"] = FakeBucket.SECRET
+        self.m.set("app/KEY", "the-one-to-get-back")
+        g = self.m.gui()
+        g.ok("/api/protect-key", {"passphrase": PASSPHRASE})
+        self.m.ok("backup", "setup", "--endpoint", self.bucket.endpoint, "--bucket",
+                  FakeBucket.BUCKET, "--key-id", FakeBucket.KEY_ID, "--with-key")
+        self.m.ok("backup")
+
+    def blank(self) -> Machine:
+        b = self.machine("new")
+        b.env["ENVKEEP_BACKUP_SECRET"] = FakeBucket.SECRET
+        return b
+
+    def recover(self, b, *extra):
+        return b.run("recover", "--endpoint", self.bucket.endpoint, "--bucket",
+                     FakeBucket.BUCKET, "--key-id", FakeBucket.KEY_ID,
+                     "--vault-dir", str(b.vault), *extra)
+
+    def test_a_blank_machine_gets_everything_back_with_only_the_passphrase(self):
+        b = self.blank()
+        r = self.recover(b)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("unlock --remember", r.stdout)
+        self.assertEqual((b.cfg_dir / "identity.enc").stat().st_mode & 0o777, 0o600)
+        self.assertFalse((b.cfg_dir / "identity.txt").exists())
+        self.assertNotEqual(b.run("get", "app/KEY").returncode, 0)       # still locked
+        g = b.gui()
+        self.assertEqual(g.call("/api/unlock-key", {"passphrase": "not the passphrase"})[0], 400)
+        g.ok("/api/unlock-key", {"passphrase": PASSPHRASE})
+        self.assertEqual(b.get("app/KEY"), "the-one-to-get-back")
+        # and it is a working install: it can write, and back up again
+        b.set("app/NEW", "written-after-recovery")
+        self.assertEqual(b.get("app/NEW"), "written-after-recovery")
+        b.ok("backup")
+
+    def test_recover_never_writes_over_a_vault_or_key_that_is_there(self):
+        r = self.m.run("recover", "--endpoint", self.bucket.endpoint, "--bucket",
+                       FakeBucket.BUCKET, "--key-id", FakeBucket.KEY_ID)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("already a vault", r.stderr)
+        self.assertEqual(self.m.config()["vault_dir"], str(self.m.vault))
+
+    def test_a_damaged_snapshot_is_refused_and_nothing_is_put_in_place(self):
+        key = next(k for k in self.bucket.objects if k.endswith("/vault.age"))
+        self.bucket.objects[key] = self.bucket.objects[key][:-1] + b"X"
+        b = self.blank()
+        r = self.recover(b)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("checksum", r.stderr)
+        self.assertFalse((b.vault / "vault.age").exists())
+        self.assertFalse((b.cfg_dir / "identity.enc").exists())
+
+    def test_recover_from_a_folder_of_files(self):
+        src = self.tmp / "copies"
+        self.m.ok("backup", "restore", "--to", str(src))
+        b = self.blank()
+        r = b.run("recover", "--from", str(src), "--vault-dir", str(b.vault))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        g = b.gui()
+        g.ok("/api/unlock-key", {"passphrase": PASSPHRASE})
+        self.assertEqual(b.get("app/KEY"), "the-one-to-get-back")
+
+    def test_the_sheet_says_how_and_holds_no_secret(self):
+        out = self.tmp / "sheet.html"
+        self.m.ok("recovery-sheet", "-o", str(out))
+        page = out.read_text()
+        self.assertEqual(out.stat().st_mode & 0o777, 0o600)
+        self.assertIn(f"--bucket {FakeBucket.BUCKET}", page)
+        self.assertIn(f"--key-id {FakeBucket.KEY_ID}", page)
+        self.assertIn("envkeep unlock --remember", page)
+        for secret in ("the-one-to-get-back", PASSPHRASE, FakeBucket.SECRET, "AGE-SECRET-KEY"):
+            self.assertNotIn(secret, page)
+        self.assertNotIn('class="warn"', page)
+        self.assertIn("recovery_sheet", self.m.config())
+
+    def test_the_sheet_warns_when_the_backup_could_not_bring_the_vault_back(self):
+        plain = self.machine("plain").init()
+        out = self.tmp / "sheet2.html"
+        r = plain.run("recovery-sheet", "-o", str(out))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("No offsite backup", out.read_text())
+        self.assertIn("No offsite backup", r.stderr)
+
+
+class BundleDelivery(Case):
+    """A sandbox fetches its bundle with nothing but its key and an address."""
+
+    def setUp(self):
+        super().setUp()
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        self.mod = load_envkeep_module()
+        self.bucket = FakeBucket(self.mod.sigv4)
+        self.addCleanup(self.bucket.stop)
+        self.m = self.machine().init()
+        self.m.env["ENVKEEP_BACKUP_SECRET"] = FakeBucket.SECRET
+        self.m.set("app/API_KEY", "app-secret-1")
+        self.m.set("other/TOKEN", "not-for-the-machine")
+        self.m.ok("backup", "setup", "--endpoint", self.bucket.endpoint, "--bucket",
+                  FakeBucket.BUCKET, "--key-id", FakeBucket.KEY_ID)
+        self.key = self.tmp / "ci.key"
+        self.m.ok("machine", "add", "ci", "app", "--key-out", str(self.key))
+        self.fid = self.mod.bundle_fetch_id(self.key.read_text())
+        bucket, case = self.bucket, self
+        case.up, case.served = True, []
+
+        class Public(BaseHTTPRequestHandler):
+            """What workers/bundles/worker.js does: one folder, exact names only."""
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                m = re.fullmatch(r"/([0-9a-f]{40})\.age", self.path)
+                body = bucket.objects.get(f"envkeep/machines/{m.group(1)}.age") if m else None
+                case.served.append(self.path)
+                if not case.up or body is None:
+                    self.send_response(503 if not case.up else 404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.web = ThreadingHTTPServer(("127.0.0.1", 0), Public)
+        self.url = f"http://127.0.0.1:{self.web.server_address[1]}/"
+        threading.Thread(target=self.web.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (self.web.shutdown(), self.web.server_close()))
+
+    def sandbox(self, *args, key=None):
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.tmp / "nohome"),
+               "XDG_CONFIG_HOME": str(self.tmp / "empty-config"),
+               "XDG_CACHE_HOME": str(self.tmp / "sandbox-cache"),
+               "ENVKEEP_BUNDLE": self.url,
+               "ENVKEEP_MACHINE_KEY": key or self.key.read_text().strip()}
+        return subprocess.run([sys.executable, ENVKEEP, *args], env=env, text=True,
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+
+    def test_every_backup_uploads_the_bundle_and_the_sandbox_fetches_it(self):
+        self.m.ok("backup")
+        name = f"envkeep/machines/{self.fid}.age"
+        self.assertIn(name, self.bucket.objects)
+        self.assertTrue(self.bucket.objects[name].startswith(b"-----BEGIN AGE ENCRYPTED FILE"))
+        self.assertNotIn("ci", name)                       # the name gives nothing away
+        r = self.sandbox("get", "app/API_KEY")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "app-secret-1"), r.stderr)
+        self.assertNotEqual(self.sandbox("get", "other/TOKEN").returncode, 0)
+        # a change reaches the sandbox with the next backup
+        self.m.set("app/API_KEY", "app-secret-2")
+        self.m.ok("backup")
+        self.assertEqual(self.sandbox("get", "app/API_KEY").stdout.strip(), "app-secret-2")
+        self.assertIn("uploaded", self.m.ok("machine", "list"))
+
+    def test_an_unchanged_bundle_is_not_sent_again(self):
+        self.m.ok("backup")
+        self.m.ok("backup")
+        puts = [k for verb, k in self.bucket.requests if verb == "PUT" and "/machines/" in k]
+        self.assertEqual(len(puts), 1)
+
+    def test_another_key_finds_nothing_and_the_snapshots_are_not_served(self):
+        self.m.ok("backup")
+        other = self.tmp / "other.key"
+        subprocess.run(["age-keygen", "-o", str(other)], capture_output=True, check=True)
+        secret = next(ln for ln in other.read_text().splitlines() if ln.startswith("AGE-SECRET"))
+        r = self.sandbox("get", "app/API_KEY", key=secret)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no bundle for this key", r.stderr)
+        self.assertNotIn("app-secret-1", r.stdout + r.stderr)
+
+    def test_the_last_copy_is_used_when_the_address_is_down(self):
+        self.m.ok("backup")
+        self.assertEqual(self.sandbox("get", "app/API_KEY").returncode, 0)
+        self.up = False
+        r = self.sandbox("get", "app/API_KEY")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "app-secret-1"), r.stderr)
+        self.assertIn("using the copy from", r.stderr)
+
+    def test_removing_the_machine_takes_its_bundle_out_of_the_bucket(self):
+        self.m.ok("backup")
+        self.m.ok("machine", "rm", "ci")
+        self.m.ok("backup")
+        self.assertFalse([k for k in self.bucket.objects if "/machines/" in k])
+        self.assertNotEqual(self.sandbox("get", "app/API_KEY").returncode, 0)
+
+    def test_pull_saves_the_bundle_for_use_without_a_network(self):
+        self.m.ok("backup")
+        out = self.tmp / "saved.age"
+        r = self.sandbox("pull", "-o", str(out))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(out.read_bytes(), self.bucket.objects[f"envkeep/machines/{self.fid}.age"])
+
+    def test_a_bundle_is_never_fetched_over_plain_http_from_elsewhere(self):
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.tmp / "nohome"),
+               "XDG_CONFIG_HOME": str(self.tmp / "empty-config"),
+               "ENVKEEP_BUNDLE": "http://bundles.example.com/",
+               "ENVKEEP_MACHINE_KEY": self.key.read_text().strip()}
+        r = subprocess.run([sys.executable, ENVKEEP, "list"], env=env, text=True,
+                           stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("https", r.stderr)
+
+
+class Doctor(Case):
+    def setUp(self):
+        super().setUp()
+        self.m = self.machine().init()
+        self.m.set("app/KEY", "value-123456")
+
+    def report(self):
+        r = self.m.run("doctor", "--json")
+        return r.returncode, json.loads(r.stdout)
+
+    def test_a_fresh_install_is_usable_and_says_what_is_missing(self):
+        code, d = self.report()
+        self.assertEqual((code, d["ok"], d["problems"]), (0, True, []))
+        warnings = " | ".join(d["warnings"])
+        self.assertIn("no passphrase", warnings)
+        self.assertIn("no offsite backup", warnings)
+        self.assertIn("no recovery sheet", warnings)
+        self.assertIn("vault decrypts (1 secrets)", d["passed"])
+
+    def test_a_key_file_other_users_can_read_is_reported(self):
+        (self.m.cfg_dir / "identity.txt").chmod(0o644)
+        _, d = self.report()
+        self.assertTrue(any("identity.txt is mode 644" in w for w in d["warnings"]), d)
+
+    def test_a_missing_vault_is_a_problem_not_a_warning(self):
+        (self.m.vault / "vault.age").unlink()
+        code, d = self.report()
+        self.assertEqual(code, 1)
+        self.assertTrue(any("no vault.age" in p for p in d["problems"]), d)
+
+    def test_a_backup_older_than_the_vault_and_a_failed_backup_are_reported(self):
+        mod = load_envkeep_module()
+        bucket = FakeBucket(mod.sigv4)
+        self.addCleanup(bucket.stop)
+        self.m.env["ENVKEEP_BACKUP_SECRET"] = FakeBucket.SECRET
+        self.m.ok("backup", "setup", "--endpoint", bucket.endpoint, "--bucket",
+                  FakeBucket.BUCKET, "--key-id", FakeBucket.KEY_ID)
+        self.m.ok("backup")
+        self.m.ok("backup", "verify")
+        _, d = self.report()
+        self.assertTrue(any(p.startswith("backed up to") for p in d["passed"]), d)
+        self.assertTrue(any("test-restored" in p for p in d["passed"]), d)
+        # the vault changes two hours after the newest snapshot
+        state = self.m.cfg_dir / ".backup-state"
+        st = json.loads(state.read_text())
+        from datetime import datetime, timedelta
+        st["last"] = (datetime.now().astimezone() - timedelta(hours=2)).isoformat(timespec="seconds")
+        state.write_text(json.dumps(st))
+        self.m.set("app/KEY", "value-changed-9")
+        _, d = self.report()
+        self.assertTrue(any("older than the vault" in w for w in d["warnings"]), d)
+        bucket.stop()
+        self.assertNotEqual(self.m.run("backup").returncode, 0)
+        code, d = self.report()
+        self.assertEqual(code, 1)
+        self.assertTrue(any("last backup failed" in p for p in d["problems"]), d)
+
 if __name__ == "__main__":
     unittest.main()

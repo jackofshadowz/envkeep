@@ -45,6 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_ping)
 
     s = sub.add_parser("doctor", help="check the setup for anything broken")
+    s.add_argument("--json", action="store_true", help="machine-readable output")
     s.set_defaults(func=cmd_doctor)
 
     s = sub.add_parser("lock", help="purge decrypted secrets / re-lock the key")
@@ -172,6 +173,32 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("count", type=int)
     b.set_defaults(func=cmd_backup_config)
 
+    s = sub.add_parser(
+        "recover", help="set up a new computer from the offsite backup",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="  envkeep recover --wrangler --bucket NAME\n"
+               "  envkeep recover --account ID --bucket NAME --key-id ID\n"
+               "  envkeep recover --from FOLDER     a snapshot that is already here\n"
+               "for a computer with no vault yet. Afterwards: envkeep unlock --remember\n")
+    s.add_argument("--from", dest="source", metavar="FOLDER",
+                   help="a folder holding vault.age, recipients.txt and identity.enc")
+    s.add_argument("--wrangler", action="store_true", help="go through wrangler's login")
+    s.add_argument("--bucket")
+    s.add_argument("--account", help="Cloudflare account ID")
+    s.add_argument("--key-id", help="R2 access key ID (its secret is read from stdin)")
+    s.add_argument("--prefix", default="envkeep/", help="folder inside the bucket")
+    s.add_argument("--endpoint", help="S3 endpoint, for a bucket that is not on R2")
+    s.add_argument("--snapshot", help="snapshot id (default: the latest)")
+    s.add_argument("--vault-dir", metavar="DIR", help="where the vault goes "
+                                                      "(default ~/env-secrets-vault)")
+    s.set_defaults(func=cmd_recover)
+
+    s = sub.add_parser("recovery-sheet",
+                       help="write a page to print: how to get the vault back")
+    s.add_argument("-o", "--output", metavar="FILE", default="~/envkeep-recovery-sheet.html")
+    s.add_argument("--open", action="store_true", help="open it in the browser")
+    s.set_defaults(func=cmd_recovery_sheet)
+
     s = sub.add_parser("mv", help="rename a secret or move it to another project")
     s.add_argument("old", metavar="NAME")
     s.add_argument("new", metavar="NEW_NAME")
@@ -229,6 +256,26 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("name")
     m.add_argument("-o", "--output", metavar="FILE")
     m.set_defaults(func=cmd_machine_export)
+    m = msub.add_parser(
+        "url", help="where machines fetch their bundles from",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="every backup uploads each machine's bundle to the bucket as\n"
+               "  <prefix>machines/<40 hex characters>.age\n"
+               "the name comes from the machine's key, so only that machine can\n"
+               "work it out, and the file is ciphertext only its key opens.\n"
+               "Serve that folder over https (workers/bundles/ in the envkeep repo\n"
+               "is a Cloudflare Worker that does exactly this), then:\n"
+               "  envkeep machine url https://bundles.example.workers.dev\n"
+               "and on the machine:\n"
+               "  ENVKEEP_BUNDLE=https://bundles.example.workers.dev \\\n"
+               "  ENVKEEP_MACHINE_KEY=… envkeep run my-app -- npm test\n")
+    m.add_argument("url", nargs="?", help="https address, or `off`")
+    m.set_defaults(func=cmd_machine_url)
+
+    s = sub.add_parser("pull", help="on a machine: download its bundle to a file")
+    s.add_argument("url", nargs="?", help="where bundles are published (default: ENVKEEP_BUNDLE)")
+    s.add_argument("-o", "--output", metavar="FILE", default="envkeep-bundle.age")
+    s.set_defaults(func=cmd_pull)
 
     s = sub.add_parser(
         "mcp", help="serve the vault to an agent over MCP (no tool returns a value)",
@@ -256,6 +303,23 @@ def build_parser() -> argparse.ArgumentParser:
                    help="add a git pre-commit hook that runs `scan --staged`")
     s.add_argument("--hook", action="store_true", help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_scan)
+
+    s = sub.add_parser(
+        "sweep", help="find vault values written down in transcripts, history or .env files",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="  envkeep sweep               agent transcripts and shell history\n"
+               "  envkeep sweep ~/code        …and every .env file under ~/code\n"
+               "  envkeep sweep --files 3     also list up to 3 files per secret\n"
+               "prints the secret's name and where it was found — never a value.\n"
+               "values shorter than 8 characters are not looked for.\n"
+               "exit status 1 when something is found.\n")
+    s.add_argument("folders", nargs="*", metavar="FOLDER", help="look for .env files here too")
+    s.add_argument("--no-agents", action="store_true",
+                   help="skip agent transcripts and shell history")
+    s.add_argument("--files", type=int, nargs="?", const=3, default=0, metavar="N",
+                   help="list up to N files for each secret (default 3)")
+    s.add_argument("--json", action="store_true", help="machine-readable output")
+    s.set_defaults(func=cmd_sweep)
 
     s = sub.add_parser(
         "run", help="run a command with a project's secrets in its environment",

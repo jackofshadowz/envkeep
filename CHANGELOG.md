@@ -28,6 +28,15 @@ Agents first: nothing in the read path waits for a person.
 - Rotation reminders: `envkeep remind NAME DAYS`, `envkeep due`, and a "Due to rotate"
   list in the app.
 - Offsite backup runs after every change and keeps the newest 30 snapshots.
+- `envkeep sweep` finds vault values written down in agent transcripts, shell history
+  and `.env` files, and names the secrets without printing a value.
+- `envkeep recover` sets up a new computer from the backup, and
+  `envkeep recovery-sheet` writes a page to print that says how.
+- `envkeep doctor` also checks permissions, whether agents can read unattended, backup
+  freshness and test-restores, the recovery sheet and the app version. `--json` for programs.
+- Machine bundles are uploaded with every backup under a name only the machine can work
+  out. `ENVKEEP_BUNDLE` may be an https address (`workers/bundles/` serves them), and
+  `envkeep pull` saves a bundle to a file.
 - The app shows when a git push or a backup failed, and whether the vault history has
   a remote at all.
 

@@ -315,31 +315,102 @@ def read_members(cfg: dict) -> list[dict]:
     return out
 
 
-def decrypt_bundle(path: str) -> dict:
-    """Open a machine bundle with the key in ENVKEEP_MACHINE_KEY(_FILE)."""
-    need("age")
-    f = Path(path).expanduser()
-    if not f.is_file():
-        die(f"no bundle at {f} (ENVKEEP_BUNDLE).")
+BUNDLE_HEAD = b"-----BEGIN AGE ENCRYPTED FILE-----"
+
+
+def bundle_fetch_id(machine_key: str) -> str:
+    """The name a machine's bundle is published under. It is derived from the
+    machine's key, so the machine can work it out and nobody else can guess
+    it; it says nothing about the key."""
+    return hashlib.sha256(b"envkeep bundle\n" + machine_key.strip().encode()).hexdigest()[:40]
+
+
+def machine_key_text() -> str:
     key = os.environ.get("ENVKEEP_MACHINE_KEY", "").strip()
     key_file = os.environ.get("ENVKEEP_MACHINE_KEY_FILE", "").strip()
-    if not key and not key_file:
+    if not key and key_file:
+        try:
+            text = Path(key_file).expanduser().read_text()
+        except OSError as e:
+            die(f"cannot read the machine key file ({e}).")
+        key = next((ln.strip() for ln in text.splitlines()
+                    if ln.strip().startswith("AGE-SECRET-KEY-")), "")
+    if not key:
         die("this is a machine bundle: put its key in ENVKEEP_MACHINE_KEY, or the "
             "path to it in ENVKEEP_MACHINE_KEY_FILE.")
-    tmpdir = None
+    return key
+
+
+def is_url(where: str) -> bool:
+    return where.lower().startswith(("https://", "http://"))
+
+
+def bundle_cache_file(fetch_id: str) -> Path:
+    base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    return base / APP / f"{fetch_id}.age"
+
+
+def fetch_bundle(url: str, key: str) -> bytes:
+    """Download this machine's bundle. `url` is where bundles are published;
+    the file name comes from the machine's key. What comes back is ciphertext.
+    The last good copy is kept, and used if the network is down."""
+    import urllib.error
+    import urllib.parse
+    import urllib.request
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" and u.hostname not in ("localhost", "127.0.0.1", "::1"):
+        die("a bundle is only fetched over https.")
+    fid = bundle_fetch_id(key)
+    full = url if u.path.endswith(".age") else url.rstrip("/") + f"/{fid}.age"
+    cache = bundle_cache_file(fid)
     try:
-        if key:
-            tmpdir = tempfile.mkdtemp(prefix="envkeep-")
-            kf = Path(tmpdir) / "key"
-            fd = os.open(str(kf), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w") as fh:
-                fh.write(key + "\n")
-        else:
-            kf = Path(key_file).expanduser()
-        out = subprocess.run(["age", "-d", "-i", str(kf), str(f)], capture_output=True)
+        req = urllib.request.Request(full, headers={"User-Agent": f"envkeep/{__version__}"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            blob = resp.read(20_000_000)
+        if not blob.startswith(BUNDLE_HEAD):
+            raise ValueError("what came back is not a bundle")
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        why = getattr(e, "reason", None) or e
+        if isinstance(e, urllib.error.HTTPError) and e.code in (403, 404):
+            why = ("there is no bundle for this key there — check the URL, and that "
+                   "the machine still exists (`envkeep machine list`)")
+        elif cache.is_file():
+            info(f"envkeep: could not fetch the bundle ({why}); using the copy from "
+                 f"{datetime.fromtimestamp(cache.stat().st_mtime):%Y-%m-%d %H:%M}.")
+            return cache.read_bytes()
+        die(f"could not fetch the bundle: {why}")
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_name(f".{cache.name}.{os.getpid()}")
+        tmp.write_bytes(blob)
+        tmp.chmod(0o600)
+        tmp.replace(cache)
+    except OSError:
+        pass                                  # a cache is a convenience
+    return blob
+
+
+def decrypt_bundle(path: str) -> dict:
+    """Open a machine bundle with the key in ENVKEEP_MACHINE_KEY(_FILE).
+    ENVKEEP_BUNDLE is a file, or the https address bundles are published at."""
+    need("age")
+    key = machine_key_text()
+    if is_url(path):
+        blob = fetch_bundle(path, key)
+    else:
+        f = Path(path).expanduser()
+        if not f.is_file():
+            die(f"no bundle at {f} (ENVKEEP_BUNDLE).")
+        blob = f.read_bytes()
+    tmpdir = tempfile.mkdtemp(prefix="envkeep-")
+    try:
+        kf = Path(tmpdir) / "key"
+        fd = os.open(str(kf), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(key + "\n")
+        out = subprocess.run(["age", "-d", "-i", str(kf)], input=blob, capture_output=True)
     finally:
-        if tmpdir:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+        shutil.rmtree(tmpdir, ignore_errors=True)
     if out.returncode != 0:
         die(f"the machine key does not open this bundle ({out.stderr.decode().strip()})")
     try:
@@ -418,6 +489,10 @@ def write_machine_bundles(cfg: dict, data: dict):
     for f in folder.glob("*.age"):                   # machines that were removed
         if f.stem not in machines:
             f.unlink()
+    # Which published name belongs to which machine, for the uploader. The
+    # names are not secret from anyone who can already read this folder.
+    index = {name: m["fetch"] for name, m in machines.items() if m.get("fetch")}
+    (folder / "index.json").write_text(json.dumps(index, indent=2, sort_keys=True) + "\n")
 
 
 def encrypt_vault(cfg: dict, data: dict):

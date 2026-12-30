@@ -23,6 +23,7 @@ MANUAL_LOCK = CONFIG_DIR / ".manual-lock"     # you pressed Lock: no automatic u
 SYNC_STATE = CONFIG_DIR / ".sync-state"       # outcome of the last git commit/push
 BACKUP_STATE = CONFIG_DIR / ".backup-state"   # outcome of the last offsite backup
 BACKUP_LOCK = CONFIG_DIR / ".backup.lock"     # one background backup at a time
+BUNDLE_STATE = CONFIG_DIR / ".bundle-state"   # machine bundles already uploaded
 UNLOCK_KC_SERVICE = KEYCHAIN_SERVICE + "-unlock"
 # The Keychain is a macOS thing. Elsewhere (Linux CI, a sandbox) the cache and
 # the remembered passphrase simply are not available; everything else works.

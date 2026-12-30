@@ -133,6 +133,49 @@ def _get(b: dict, secret, key: str, missing_ok: bool = False):
         shutil.rmtree(d, ignore_errors=True)
 
 
+def _delete(b: dict, secret, key: str):
+    if b.get("transport") == "wrangler":
+        _wrangler(b, "r2", "object", "delete", f"{b['bucket']}/{key}", "--remote")
+    else:
+        _s3(b, secret, "DELETE", key)
+
+
+def publish_bundles(cfg: dict, b: dict, secret) -> int:
+    """Put each machine's bundle in the bucket, under a name only that machine
+    can work out, so a sandbox can fetch it. Only bundles that changed are
+    sent, and those of removed machines are taken away. A bundle is ciphertext
+    for one machine's key; this never fails the backup it rides on."""
+    folder = machines_dir(cfg)
+    try:
+        index = json.loads((folder / "index.json").read_text())
+    except (OSError, ValueError):
+        index = {}
+    state, sent = read_state(BUNDLE_STATE), 0
+    base = b.get("prefix", "") + "machines/"
+    for name, fid in index.items():
+        f = folder / f"{name}.age"
+        if not f.is_file() or not re.fullmatch(r"[0-9a-f]{40}", str(fid)):
+            continue
+        data = f.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        if state.get(fid, {}).get("sha256") == digest or not data.startswith(BUNDLE_HEAD):
+            continue
+        try:
+            _put(b, secret, f"{base}{fid}.age", data)
+        except ValueError:
+            continue
+        state[fid] = {"sha256": digest, "when": now_iso()}
+        sent += 1
+    for fid in [k for k in state if k not in index.values()]:
+        try:
+            _delete(b, secret, f"{base}{fid}.age")
+            del state[fid]
+        except ValueError:
+            pass
+    write_state(BUNDLE_STATE, state)
+    return sent
+
+
 def backup_secret(b: dict):
     if b.get("transport") == "wrangler":
         return None                           # wrangler holds its own login
@@ -292,9 +335,11 @@ def backup_run(cfg: dict, with_key: bool | None = None, source: str = "cli") -> 
         _put(b, None, b.get("prefix", "") + "index.json",
              json.dumps(sorted(set(index + [snap])), indent=2).encode())
     pruned = backup_prune(b, secret, snap)
+    bundles = publish_bundles(cfg, b, secret)
     write_state(BACKUP_STATE, {"ok": True, "last": manifest["created"], "last_id": snap,
                                "key": manifest["includes_key"]})
-    log_access(cfg, "backup", snap + (f" (removed {pruned} old)" if pruned else ""), source)
+    log_access(cfg, "backup", snap + (f" (removed {pruned} old)" if pruned else "")
+               + (f" ({bundles} machine bundle(s) sent)" if bundles else ""), source)
     return {"id": snap, "files": sorted(files), "key": manifest["includes_key"], "note": note}
 
 
@@ -322,11 +367,7 @@ def backup_prune(b: dict, secret, newest: str) -> int:
             base = f"{b.get('prefix', '')}{snap}/"
             for name in SNAPSHOT_FILES:
                 try:                      # a file that is not there is fine
-                    if b.get("transport") == "wrangler":
-                        _wrangler(b, "r2", "object", "delete",
-                                  f"{b['bucket']}/{base}{name}", "--remote")
-                    else:
-                        _s3(b, secret, "DELETE", base + name)
+                    _delete(b, secret, base + name)
                 except ValueError:
                     pass
         if gone and b.get("transport") == "wrangler":
