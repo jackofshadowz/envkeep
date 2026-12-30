@@ -55,6 +55,17 @@ STRIPE_KEY="$(envkeep get my-app/STRIPE_KEY)" python run.py
 envkeep get my-app/STRIPE_KEY
 ```
 
+Storing one works the same way round — give the value on stdin, so it never lands in
+scrollback, shell history or `ps`:
+
+```bash
+# good — nothing on the command line; confirms with length + digest, not the value
+printf '%s' "$VALUE" | envkeep set my-app/STRIPE_KEY
+
+# avoid — the value is on argv, visible to every process and to your history file
+envkeep set my-app/STRIPE_KEY "sk_live_…"
+```
+
 ## Why Envkeep + aider works well
 
 - You stay in control of the shell — aider only ever sees the **names** you mention.

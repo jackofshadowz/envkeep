@@ -25,7 +25,7 @@ jobs:
           ./envkeep --version
           ./envkeep init --vault-dir "$RUNNER_TEMP/vault"
 
-          ./envkeep set my-app/TOKEN "hello-ci"
+          printf '%s' "hello-ci" | ./envkeep set my-app/TOKEN
           test "$(./envkeep get my-app/TOKEN)" = "hello-ci"
 
           ./envkeep list | grep -q "my-app/TOKEN"
@@ -44,6 +44,86 @@ jobs:
           ./envkeep log --tail 10
           echo "smoke test passed"
 
+      - name: Values never travel on argv
+        run: |
+          set -euo pipefail
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/cfg3"
+          chmod +x envkeep
+          ./envkeep init --vault-dir "$RUNNER_TEMP/vault3"
+
+          # ping proves envkeep ran without decrypting anything, and every line
+          # it prints is attributable to envkeep
+          ./envkeep ping | grep -q "^envkeep "
+          ./envkeep ping --json | grep -q '"ok": true'
+
+          # the value arrives on stdin and is stored byte-exact
+          printf '%s' 'sk-live-piped' | ./envkeep set my-app/PIPED
+          test "$(./envkeep get my-app/PIPED)" = "sk-live-piped"
+
+          # one trailing newline is the shell's, not the secret's
+          echo 'sk-live-echoed' | ./envkeep set my-app/ECHOED
+          test "$(./envkeep get my-app/ECHOED)" = "sk-live-echoed"
+
+          # multi-line values survive the round trip untouched
+          printf -- '-----BEGIN-----\nmiddle\n-----END-----' | ./envkeep set my-app/PEM
+          test "$(./envkeep get my-app/PEM | shasum -a 256)" \
+             = "$(printf -- '-----BEGIN-----\nmiddle\n-----END-----' | shasum -a 256)"
+
+          # get | set is byte-exact both ways
+          ./envkeep get my-app/PIPED | ./envkeep set my-app/COPIED
+          test "$(./envkeep get my-app/COPIED)" = "sk-live-piped"
+
+          # `set` confirms with a shape, never the value
+          printf '%s' 'sk-live-secret' | ./envkeep set my-app/QUIET > "$RUNNER_TEMP/setout" 2>&1
+          ! grep -q "sk-live-secret" "$RUNNER_TEMP/setout"
+          grep -q "sha256:" "$RUNNER_TEMP/setout"
+
+          # no stdin and no terminal: a hard error naming the channel, not a prompt
+          ! ./envkeep set my-app/NOTHING < /dev/null 2>"$RUNNER_TEMP/err"
+          grep -q "envkeep: channel: stdin" "$RUNNER_TEMP/err"
+
+          # the argv form still works, but says why it should not be used
+          ./envkeep set my-app/LEGACY "on-argv" 2>"$RUNNER_TEMP/warn"
+          test "$(./envkeep get my-app/LEGACY)" = "on-argv"
+          grep -q "command-line argument" "$RUNNER_TEMP/warn"
+
+          # commands that must prompt refuse instead of hanging when there is no TTY
+          ENVKEEP_NO_TTY=1 ./envkeep protect-key 2>"$RUNNER_TEMP/tty" || true
+          grep -q "envkeep: channel: TTY" "$RUNNER_TEMP/tty"
+          ENVKEEP_NO_TTY=1 ./envkeep init 2>"$RUNNER_TEMP/tty2" || true
+          grep -q "envkeep: channel: TTY" "$RUNNER_TEMP/tty2"
+
+          # fields hold credentials too: --set takes the value off stdin
+          printf '%s' 'field-from-stdin' | ./envkeep field my-app/PIPED PASSWORD --set
+          test "$(./envkeep field my-app/PIPED PASSWORD)" = "field-from-stdin"
+
+          # …and confirms with a shape, never the value
+          printf '%s' 'field-secret' | ./envkeep field my-app/PIPED TOKEN --set \
+            > "$RUNNER_TEMP/fieldout" 2>&1
+          ! grep -q "field-secret" "$RUNNER_TEMP/fieldout"
+          grep -q "sha256:" "$RUNNER_TEMP/fieldout"
+
+          # no stdin, no terminal: the same hard error, same named channel
+          ! ./envkeep field my-app/PIPED NOTHING --set < /dev/null 2>"$RUNNER_TEMP/ferr"
+          grep -q "envkeep: channel: stdin" "$RUNNER_TEMP/ferr"
+
+          # KEY=VALUE still works, and says why it should not be used
+          ./envkeep field my-app/PIPED USERNAME=ops@acme.io 2>"$RUNNER_TEMP/fwarn"
+          test "$(./envkeep field my-app/PIPED USERNAME)" = "ops@acme.io"
+          grep -q "command-line argument" "$RUNNER_TEMP/fwarn"
+
+          # --set and KEY=VALUE are not combinable, and --set needs a key
+          ! ./envkeep field my-app/PIPED "K=V" --set < /dev/null
+          ! ./envkeep field my-app/PIPED --set < /dev/null
+          ! ./envkeep field my-app/PIPED PASSWORD --set --rm < /dev/null
+
+          # reading, listing and removing a field are unchanged
+          ./envkeep field my-app/PIPED | grep -q "PASSWORD"
+          ./envkeep field my-app/PIPED PASSWORD --rm
+          ! ./envkeep field my-app/PIPED | grep -q "PASSWORD"
+
+          echo "argv/stdin/TTY tests passed"
+
       - name: Name matching, metadata and diagnostics
         run: |
           set -euo pipefail
@@ -52,7 +132,7 @@ jobs:
           ./envkeep init --vault-dir "$RUNNER_TEMP/vault2"
 
           # a name written with spaces, the way the app stores multi-word entries
-          ./envkeep set "zone cloudflare email" "tok-53"
+          printf '%s' "tok-53" | ./envkeep set "zone cloudflare email"
 
           # the same secret, addressed every way a person or agent might type it
           test "$(./envkeep get zone cloudflare email)"   = "tok-53"   # bare words
@@ -65,14 +145,14 @@ jobs:
           grep -q "Did you mean" "$RUNNER_TEMP/err"
 
           # `set` updates the existing entry instead of making a near-duplicate
-          ./envkeep set "zone/cloudflare/email" "tok-53b"
+          printf '%s' "tok-53b" | ./envkeep set "zone/cloudflare/email"
           test "$(./envkeep list | grep -c cloudflare)" = "1"
           test "$(./envkeep get zone cloudflare email)" = "tok-53b"
 
           # metadata: notes, fields, tags
           ./envkeep note "zone cloudflare email" "rotate quarterly"
           test "$(./envkeep note zone/cloudflare/email)" = "rotate quarterly"
-          ./envkeep field "zone cloudflare email" "api token=deadbeef"
+          printf '%s' "deadbeef" | ./envkeep field "zone cloudflare email" "api token" --set
           ./envkeep field "zone cloudflare email" | grep -q "api token"
           test "$(./envkeep field zone/cloudflare/email "api token")" = "deadbeef"
           test "$(./envkeep get zone cloudflare email --field api-token)" = "deadbeef"

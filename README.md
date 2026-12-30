@@ -89,9 +89,18 @@ envkeep init
 Add a secret, then read it in a coding session:
 
 ```bash
-envkeep set my-app/OPENAI_API_KEY      # hidden prompt; or pass inline
+envkeep set my-app/OPENAI_API_KEY      # hidden prompt (or pipe the value in)
 envkeep get my-app/OPENAI_API_KEY      # prints just the value
 eval "$(envkeep env my-app)"           # load the whole project into your shell
+```
+
+Writing from a script or an agent? Give the value on **stdin**, never on the
+command line — argv is readable by every process on the machine via `ps`, and
+agent harnesses log the command lines they run:
+
+```bash
+printf '%s' "$VALUE" | envkeep set my-app/OPENAI_API_KEY
+# ✓ Added my-app/OPENAI_API_KEY  (51 chars, url-safe base64, sha256:9f2c1ab4)
 ```
 
 ## 🧠 How it works
@@ -116,7 +125,9 @@ eval "$(envkeep env my-app)"           # load the whole project into your shell
 ## 🛠️ CLI reference
 
 ```bash
-envkeep set  my-app/STRIPE_KEY [value]   # add / update (hidden prompt if omitted)
+printf '%s' "$V" | envkeep set my-app/STRIPE_KEY   # add / update — value on stdin
+envkeep set  my-app/STRIPE_KEY           # …or a hidden prompt, with a terminal
+envkeep ping                             # proof envkeep ran + vault/key/TTY state
 envkeep get  my-app/STRIPE_KEY           # print one value
 envkeep get  my-app/LOGIN --field URL    # print one extra field instead
 envkeep show my-app/STRIPE_KEY           # what's in here? (never prints values)
@@ -133,6 +144,7 @@ envkeep rm   my-app/STRIPE_KEY
 
 # metadata (stored with the secret, never injected by `env`)
 envkeep note  my-app/STRIPE_KEY [text]   # show / set / --clear a note
+printf '%s' "$V" | envkeep field my-app/LOGIN PASSWORD --set  # extra field, off stdin
 envkeep field my-app/LOGIN [KEY=VAL]     # extra fields (USERNAME, URL, …)
 envkeep tag   my-app/STRIPE_KEY prod db  # add tags (--rm x, --clear, omit to list)
 envkeep tags                             # every tag in the vault, with counts

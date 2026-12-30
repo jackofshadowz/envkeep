@@ -154,7 +154,10 @@ def totp_uri(secret: str, account: str) -> str:
 
 
 def die(msg: str, code: int = 1):
-    print(f"error: {msg}", file=sys.stderr)
+    # Prefixed with the tool name on purpose: a caller that sees no line starting
+    # with "envkeep:" on either stream did not get a failure out of envkeep — it
+    # failed to start envkeep at all. See `cmd_ping`.
+    print(f"envkeep: error: {msg}", file=sys.stderr)
     sys.exit(code)
 
 
@@ -165,6 +168,102 @@ def info(msg: str):
 def need(tool: str):
     if shutil.which(tool) is None:
         die(f"`{tool}` not found on PATH. Install with: brew install age")
+
+
+# --------------------------------------------------------------------------- #
+# Interactive channels (TTY / stdin)
+# --------------------------------------------------------------------------- #
+#
+# envkeep has two kinds of caller: a person at a terminal, and a coding agent's
+# local-exec shell. The agent has no terminal, so any prompt it reaches is a hang
+# or an abort with nothing on stderr — which gets reported upstream as "envkeep is
+# broken" when envkeep was in fact waiting for a human who was never there. Every
+# prompt therefore goes through the helpers below, which fail immediately and name
+# the channel that is missing instead of blocking on it.
+
+
+def have_tty() -> bool:
+    """True when a human could actually answer a prompt.
+
+    `getpass` prompts on /dev/tty, so that is what we test: stdin can perfectly
+    well be a pipe (the way a value *should* arrive) with a terminal still
+    attached for the prompt.
+    """
+    if os.environ.get("ENVKEEP_NO_TTY"):        # explicit non-interactive caller
+        return False
+    try:
+        with open("/dev/tty"):
+            return True
+    except OSError:
+        return sys.stdin.isatty() and sys.stderr.isatty()
+
+
+def die_channel(channel: str, problem: str, fix: str, code: int = 1):
+    """Fail loudly, naming the link that broke.
+
+    The whole point is the caller's next sentence: "envkeep refused because the
+    TTY channel is missing" reads very differently from "envkeep is down", and
+    only one of them is ever true here.
+    """
+    print(f"envkeep: error: {problem}", file=sys.stderr)
+    print(f"envkeep: channel: {channel}", file=sys.stderr)
+    print(f"envkeep: fix: {fix}", file=sys.stderr)
+    sys.exit(code)
+
+
+def require_tty(what: str):
+    """Refuse to reach for a prompt that nothing can answer."""
+    if not have_tty():
+        die_channel(
+            "TTY",
+            f"`envkeep {what}` has to prompt for input and this process has no "
+            f"terminal",
+            f"run `envkeep {what}` yourself in a terminal on this Mac — an agent's "
+            f"shell has no way to answer the prompt")
+
+
+def pipe_hint(*argv: str) -> str:
+    """The command line the caller should have used, ready to copy."""
+    return "printf '%s' \"$VALUE\" | envkeep " + " ".join(shlex.quote(a) for a in argv)
+
+
+def read_secret_value(cmd: str, label: str, hint: str,
+                      argv_value: str | None, piped: str | None) -> str:
+    """Obtain a secret value without routing it through argv.
+
+    Shared by every command that stores secret material — `set` and `field`
+    alike, because a password parked in a field is no less a password.
+
+    Precedence: an explicit argv value (still accepted, loudly discouraged) →
+    stdin whenever stdin is a pipe or a file → a hidden prompt when a terminal is
+    attached. There is deliberately no fourth case: with neither stdin nor a
+    terminal we refuse, rather than prompt at something that will never answer.
+    """
+    if argv_value is not None:
+        info("warning: the value was passed as a command-line argument. argv is "
+             "readable by every process on this Mac (`ps`), and agent harnesses "
+             "log the command lines they run — so the value is already exposed "
+             "before envkeep sees it. Pipe it in instead:\n"
+             f"  {hint}")
+        return argv_value
+
+    if piped is not None:
+        if piped == "":
+            die_channel(
+                "stdin",
+                "no value to store: stdin is not a terminal and had nothing on it",
+                f"pipe the value in — {hint} — or run the command in a terminal "
+                f"to be prompted for it")
+        # One trailing newline is the shell's (`echo`, a heredoc), not part of the
+        # secret. `printf '%s'` and a piped `envkeep get` both send none.
+        if piped.endswith("\n"):
+            piped = piped[:-1]
+            if piped.endswith("\r"):
+                piped = piped[:-1]
+        return piped
+
+    require_tty(cmd)
+    return getpass.getpass(f"Value for {label}: ")
 
 
 def load_config() -> dict:
@@ -644,6 +743,13 @@ def cmd_init(args):
     need("age-keygen")
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 
+    if args.vault_dir is None and not have_tty():
+        die_channel(
+            "TTY",
+            "`envkeep init` needs to ask where the vault lives and this process "
+            "has no terminal",
+            "pass the path instead: envkeep init --vault-dir ~/env-secrets-vault")
+
     # 1. identity key
     if not IDENTITY_FILE.exists():
         info("Generating your personal age key…")
@@ -697,7 +803,8 @@ def cmd_init(args):
     print("Next:")
     print("  • Share your PUBLIC key above with a teammate so they can add you,")
     print("    or send teammates' keys to yourself and run `envkeep add-member`.")
-    print("  • `envkeep set NAME` to add a secret.")
+    print("  • Add a secret — the value goes on stdin, never on the command line:")
+    print("      printf '%s' \"$VALUE\" | envkeep set my-app/OPENAI_API_KEY")
     print("  • `envkeep sync` on each machine to load secrets into the Keychain.")
     print("  • Make the vault dir a private git repo for team sync (auto_git is on).")
 
@@ -928,6 +1035,77 @@ def value_shape(val: str) -> str:
     return ", ".join(bits)
 
 
+def cmd_ping(args):
+    """Prove envkeep ran, and report the channels a read or write depends on.
+
+    Nothing in here decrypts, shells out to git, or touches the Keychain, so it
+    cannot hang and cannot prompt — it answers in milliseconds or the process
+    never started.
+
+    That is the entire point. `envkeep set` failing and `envkeep set` never being
+    spawned look identical to a caller that only sees "no output": one is a vault
+    problem, the other is a broken exec channel between the agent and this Mac,
+    and they have completely different fixes. Every line printed here begins with
+    `envkeep`, so a caller that sees no such line anywhere on stdout or stderr has
+    its answer — envkeep did not run, and the fault is upstream of it.
+    """
+    cfg = load_config()
+    vf = vault_file(cfg) if cfg.get("vault_dir") else None
+    if not key_protected(cfg):
+        key = "not passphrase-protected"
+    elif session_valid():
+        key = "unlocked"
+    else:
+        key = "passphrase-locked"
+
+    blockers = []
+    if not cfg.get("vault_dir"):
+        blockers.append("not initialised — run `envkeep init --vault-dir PATH`")
+    elif not vf.exists():
+        blockers.append(f"no vault.age at {vf}")
+    if key == "passphrase-locked":
+        blockers.append("vault key is passphrase-locked — run `envkeep unlock` in "
+                        "a terminal on this Mac (or unlock in Envkeep.app); a "
+                        "non-interactive caller cannot do it")
+
+    state = {
+        "tool": "envkeep",
+        "version": __version__,
+        "pid": os.getpid(),
+        "ok": not blockers,
+        "vault": str(vf) if vf else None,
+        "vault_present": bool(vf and vf.exists()),
+        "key": key,
+        # Named because it decides whether the Keychain is on the read path at
+        # all: "none" means reads never touch `security`, so a locked login
+        # Keychain cannot be what is failing.
+        "cache": cfg.get("cache", "none"),
+        "stdin_tty": sys.stdin.isatty(),
+        "tty": have_tty(),
+        "blockers": blockers,
+    }
+
+    if args.json:
+        print(json.dumps(state, indent=2))
+    else:
+        print(f"envkeep {__version__} · pid {state['pid']} · "
+              f"{'ok' if state['ok'] else 'blocked'}")
+        print(f"envkeep   vault  {state['vault'] or '(not configured)'}"
+              f"{'' if state['vault_present'] else '  ← missing'}")
+        print(f"envkeep   key    {key}")
+        print(f"envkeep   cache  "
+              + ("keychain (reads may consult the login Keychain, and fall back "
+                 "to the vault if it refuses)" if cache_enabled(cfg)
+                 else "none — decrypt-on-demand, the Keychain is not on the read path"))
+        print(f"envkeep   stdin  "
+              f"{'terminal' if state['stdin_tty'] else 'pipe, file or /dev/null'}")
+        print(f"envkeep   tty    "
+              f"{'attached' if state['tty'] else 'none — prompts are refused, never hung'}")
+        for b in blockers:
+            print(f"envkeep   ✗      {b}")
+    sys.exit(1 if blockers else 0)
+
+
 def cmd_doctor(args):
     """Check every part of the setup that can silently break, in one pass."""
     ok, warn, bad = [], [], []
@@ -1095,6 +1273,7 @@ def cmd_protect_key(args):
         die("vault key is already passphrase-protected.")
     if not IDENTITY_FILE.exists():
         die("no identity key found. Run `envkeep init` first.")
+    require_tty("protect-key")
     p1 = getpass.getpass("New passphrase for your vault key: ")
     if len(p1) < 6:
         die("passphrase too short (minimum 6 characters).")
@@ -1116,6 +1295,7 @@ def cmd_unprotect_key(args):
     cfg = require_config()
     if not key_protected(cfg):
         die("vault key is not passphrase-protected.")
+    require_tty("unprotect-key")
     p = getpass.getpass("Passphrase: ")
     ok, _ = _openssl(["enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "200000",
                       "-in", str(ENC_IDENTITY), "-out", str(IDENTITY_FILE)], p)
@@ -1140,6 +1320,7 @@ def cmd_unlock(args):
     if not key_protected(cfg):
         info("Vault key isn't passphrase-protected — nothing to unlock.")
         return
+    require_tty("unlock")
     if not start_session(cfg, getpass.getpass("Passphrase: ")):
         die("wrong passphrase.")
     log_access(cfg, "unlock", "cli")
@@ -1364,6 +1545,13 @@ def cmd_import(args):
 @mutating
 def cmd_set(args):
     cfg = require_config()
+    # Drain stdin before anything else: `git pull` and `age` inherit this
+    # process's stdin, and a credential helper of theirs reading it would swallow
+    # the secret. Doing it here also means a missing value fails before we touch
+    # the vault at all.
+    piped = None
+    if args.value is None and not sys.stdin.isatty():
+        piped = sys.stdin.read()
     git_sync_pull(cfg)
     data = decrypt_vault(cfg)
     # Update the existing secret when the name only differs in separators/case,
@@ -1374,14 +1562,13 @@ def cmd_set(args):
         if len(twins) == 1:
             name = twins[0]
             info(f'(updating the existing secret "{name}")')
-    value = args.value
-    if value is None:
-        value = getpass.getpass(f"Value for {name}: ")
+    value = read_secret_value("set", name, pipe_hint("set", name),
+                              args.value, piped)
     if value == "":
         die("empty value — aborting.")
     if value != value.strip():
         info("warning: the value has leading/trailing whitespace — stored as-is. "
-             "Re-run with the trimmed value if that was a copy/paste artefact.")
+             "Re-pipe it trimmed if that was a copy/paste artefact.")
     existed = name in data["secrets"]
     was_fresh = cache_fresh(cfg)          # before the write moves the digest
     # preserve any notes/fields already attached to this secret
@@ -1393,7 +1580,10 @@ def cmd_set(args):
         cache_stamp_write(cfg)            # cache still matches the new vault
     git_commit_push(cfg, f"{'update' if existed else 'add'} {name}")
     log_access(cfg, "update" if existed else "add", name)
-    print(f"✓ {'Updated' if existed else 'Added'} {name}")
+    # The shape, never the value: enough for the caller to confirm it stored what
+    # it meant to store (right length, right digest) without printing a secret
+    # into a transcript. Same vocabulary as `envkeep show`.
+    print(f"✓ {'Updated' if existed else 'Added'} {name}  ({value_shape(value)})")
 
 
 @mutating
@@ -1447,14 +1637,32 @@ def cmd_field(args):
     Fields are metadata stored alongside the secret — they are NOT injected by
     `envkeep env` and the access log records names only, never values.
 
-        envkeep field app/LOGIN                 # list field names
-        envkeep field app/LOGIN USERNAME        # print one field's value
-        envkeep field app/LOGIN USERNAME=ops@x  # set a field
-        envkeep field app/LOGIN USERNAME --rm   # remove a field
+        envkeep field app/LOGIN                       # list field names
+        envkeep field app/LOGIN USERNAME              # print one field's value
+        printf '%s' "$V" | envkeep field app/LOGIN PASSWORD --set   # set a field
+        envkeep field app/LOGIN USERNAME=ops@x        # set a field (value on argv)
+        envkeep field app/LOGIN USERNAME --rm         # remove a field
+
+    Fields hold credentials as often as the primary value does — a password next
+    to its URL, a client secret next to its ID — so `--set` takes the value the
+    same way `envkeep set` does: off stdin, never off argv. The `KEY=VALUE` form
+    still works and still warns.
     """
     cfg = require_config()
     spec = args.spec
-    mutate = spec is not None and ("=" in spec or args.rm)
+    if args.set and args.rm:
+        die("`--set` and `--rm` do opposite things — pick one.")
+    if args.set and spec is None:
+        die("`--set` needs the field key: "
+            + pipe_hint("field", "NAME", "KEY", "--set"))
+    if args.set and "=" in spec:
+        die("with `--set` give just the field key — the value comes from stdin, "
+            "not from KEY=VALUE. That is the whole point: argv is logged.")
+    # Drain stdin before `git pull`/`age` can inherit and swallow the value.
+    piped = None
+    if args.set and not sys.stdin.isatty():
+        piped = sys.stdin.read()
+    mutate = spec is not None and ("=" in spec or args.rm or args.set)
     if mutate:
         git_sync_pull(cfg)
     data = decrypt_vault(cfg)
@@ -1470,11 +1678,21 @@ def cmd_field(args):
             print(k)
         return
 
-    if "=" in spec:                               # set
+    if args.set:                                  # set, value off stdin/prompt
+        key = spec.strip()
+        if not key:
+            die("field key is empty.")
+        val = read_secret_value("field", f"field {key} on {name}",
+                                pipe_hint("field", name, key, "--set"), None, piped)
+        fields[key] = val
+        action = f"set field {key}"
+    elif "=" in spec:                             # set, value off argv
         key, val = spec.split("=", 1)
         key = key.strip()
         if not key:
             die("field key is empty.")
+        read_secret_value("field", f"field {key} on {name}",
+                          pipe_hint("field", name, key, "--set"), val, None)
         fields[key] = val
         action = f"set field {key}"
     elif args.rm:                                 # remove
@@ -1492,7 +1710,10 @@ def cmd_field(args):
     encrypt_vault(cfg, data)
     git_commit_push(cfg, f"{action} on {name}")
     log_access(cfg, "field", name)
-    print(f"✓ {action[0].upper() + action[1:]} on {name}")
+    # Shape, not value — same contract as `set` and `show`, so a caller can
+    # confirm what landed without printing a credential into a transcript.
+    shape = f"  ({value_shape(val)})" if action.startswith("set field") else ""
+    print(f"✓ {action[0].upper() + action[1:]} on {name}{shape}")
 
 
 @mutating
@@ -1664,6 +1885,7 @@ def cmd_rotate_identity(args):
 
     # install the new identity (re-protect with a passphrase if it was protected)
     if was_protected:
+        require_tty("rotate-identity")
         p1 = getpass.getpass("New passphrase for the rotated key: ")
         if len(p1) < 6:
             die("passphrase too short (min 6).")
@@ -3262,6 +3484,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("name", nargs="+", metavar="NAME")
     s.set_defaults(func=cmd_show)
 
+    s = sub.add_parser(
+        "ping", help="prove envkeep ran; report vault/key/TTY state",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="never decrypts, never prompts, never touches git — so no output at\n"
+               "all means envkeep did not run, not that the vault is broken.\n")
+    s.add_argument("--json", action="store_true", help="machine-readable output")
+    s.set_defaults(func=cmd_ping)
+
     s = sub.add_parser("doctor", help="check the setup for anything broken")
     s.set_defaults(func=cmd_doctor)
 
@@ -3308,9 +3538,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="KEY=VALUE lines (no 'export '), for writing a .env file")
     s.set_defaults(func=cmd_env)
 
-    s = sub.add_parser("set", help="add/update a secret")
+    s = sub.add_parser(
+        "set", help="add/update a secret (value on stdin)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="give the value on stdin — argv is world-readable via `ps` and is\n"
+               "logged verbatim by agent harnesses:\n"
+               "  printf '%s' \"$VALUE\" | envkeep set my-app/CRM_API_KEY\n"
+               "one trailing newline is stripped. With a terminal and no stdin you\n"
+               "get a hidden prompt; with neither, the command refuses.\n")
     s.add_argument("name")
-    s.add_argument("value", nargs="?", help="omit to be prompted (hidden)")
+    s.add_argument("value", nargs="?",
+                   help="DISCOURAGED: value inline (exposed on argv). Pipe it "
+                        "on stdin instead.")
     s.set_defaults(func=cmd_set)
 
     s = sub.add_parser("rm", help="remove a secret")
@@ -3324,10 +3563,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--clear", action="store_true", help="remove the note")
     s.set_defaults(func=cmd_note)
 
-    s = sub.add_parser("field", help="add/read/list/remove extra fields on a secret")
+    s = sub.add_parser(
+        "field", help="add/read/list/remove extra fields on a secret",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="fields hold credentials too, so set them off stdin:\n"
+               "  printf '%s' \"$VALUE\" | envkeep field app/LOGIN PASSWORD --set\n"
+               "the KEY=VALUE form still works, but puts the value on argv.\n")
     s.add_argument("name")
     s.add_argument("spec", nargs="?",
                    help="KEY=VALUE to set, KEY to read, or omit to list field names")
+    s.add_argument("--set", action="store_true",
+                   help="set the field named KEY, taking the value from stdin "
+                        "(or a hidden prompt) instead of argv")
     s.add_argument("--rm", action="store_true", help="remove the field named KEY")
     s.set_defaults(func=cmd_field)
 
@@ -3373,7 +3620,12 @@ def main():
     try:
         args.func(args)
     except Locked:
-        die("vault key is locked. Run `envkeep unlock` (or unlock in the app).")
+        die_channel(
+            "TTY (passphrase prompt)",
+            "the vault key is passphrase-locked, so nothing can be decrypted",
+            "run `envkeep unlock` in a terminal on this Mac, or unlock in "
+            "Envkeep.app — the passphrase prompt cannot be answered from a "
+            "non-interactive shell")
     except Busy as e:
         die(str(e))
 

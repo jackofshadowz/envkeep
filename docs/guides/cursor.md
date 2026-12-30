@@ -39,7 +39,9 @@ alwaysApply: true
 ---
 Secrets are stored in **envkeep**, not in committed `.env` files.
 To use one: `envkeep get <project>/<KEY>`, or load a project with
-`eval "$(envkeep env <project>)"`. Never print secret values into the chat —
+`eval "$(envkeep env <project>)"`. To store one, pipe the value in —
+`printf '%s' "$VALUE" | envkeep set <project>/<KEY>` — never on the command
+line, where argv gets logged. Never print secret values into the chat —
 inject them through the environment of the command that needs them.
 ```
 
