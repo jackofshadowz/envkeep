@@ -194,7 +194,11 @@ Keep an encrypted copy of the vault in a Cloudflare R2 bucket (or any S3-compati
 bucket, with `--endpoint`). Set it up in **Settings → Offsite backup**, or:
 
 ```bash
-# in the Cloudflare dashboard: create a bucket, then an R2 API token limited to it
+# simplest, if you use wrangler: go through its login, with no key for envkeep to hold
+wrangler r2 bucket create envkeep-backups
+envkeep backup setup --wrangler --bucket envkeep-backups [--with-key]
+
+# or with an R2 API token limited to the bucket (created in the Cloudflare dashboard)
 printf '%s' "$R2_SECRET" | envkeep backup setup --account <account-id> \
     --bucket envkeep-backups --key-id <access-key-id> [--with-key]
 envkeep backup                        # take a snapshot
@@ -215,7 +219,7 @@ What is uploaded, and nothing else:
 - Both encrypted files are checked for an age header before upload; anything else stops the backup.
 - Every run is a new timestamped snapshot. Nothing is overwritten, and pruning is left to an R2 lifecycle rule.
 - `restore` downloads into an empty folder, checks every file against the snapshot's SHA-256, and never touches the live vault.
-- The bucket's secret access key is kept in the Keychain, not in `config.json`.
+- With `--wrangler`, envkeep holds no Cloudflare credential at all. With an access key, its secret is kept in the Keychain, not in `config.json`.
 - A vault backup is only as useful as your access to a key that opens it. Either include the passphrase-encrypted key, or keep the key somewhere else you trust.
 
 To back up on a schedule, run `envkeep backup` from `launchd` or `cron`.
