@@ -1,0 +1,17 @@
+# A Cloudflare Worker that lets sandboxes and CI fetch their machine bundles.
+#
+#   1. set bucket_name below to your backup bucket (envkeep backup status)
+#   2. npx wrangler deploy            (from this folder)
+#   3. envkeep machine url https://envkeep-bundles.<your-subdomain>.workers.dev
+#
+# It can read one folder of ciphertext and has no other access.
+name = "envkeep-bundles"
+main = "worker.js"
+compatibility_date = "2026-01-01"
+
+[vars]
+PREFIX = "envkeep/"     # the backup's prefix, with its trailing slash
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "YOUR-BACKUP-BUCKET"
