@@ -278,6 +278,191 @@ class Flexible(Case):
                                              "tags": ["x"]})[0], 400)
 
 
+class FakeBucket:
+    """A stand-in for R2: an S3-style HTTP server that keeps objects in memory
+    and rejects any request whose signature it cannot reproduce."""
+
+    KEY_ID, SECRET, BUCKET = "testkeyid", "test-secret-access-key", "vault-backups"
+
+    def __init__(self, sigv4):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, unquote, urlsplit
+        import threading
+        self.objects, self.requests = {}, []
+        bucket = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def reply(self, code, body=b"", ctype="application/xml"):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def handle_any(self):
+                u = urlsplit(self.path)
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                signed = {"host": self.headers["Host"],
+                          "x-amz-content-sha256": self.headers.get("x-amz-content-sha256", ""),
+                          "x-amz-date": self.headers.get("x-amz-date", "")}
+                want = sigv4(self.command, self.headers["Host"], u.path, u.query, signed,
+                             hashlib.sha256(body).hexdigest(), bucket.KEY_ID, bucket.SECRET,
+                             "auto", signed["x-amz-date"])
+                if self.headers.get("Authorization") != want:
+                    return self.reply(403, b"<Error><Code>SignatureDoesNotMatch</Code>"
+                                           b"<Message>bad signature</Message></Error>")
+                parts = u.path.lstrip("/").split("/", 1)
+                if parts[0] != bucket.BUCKET:
+                    return self.reply(404, b"<Error><Code>NoSuchBucket</Code></Error>")
+                key = unquote(parts[1]) if len(parts) > 1 else ""
+                bucket.requests.append((self.command, key))
+                if self.command == "PUT":
+                    bucket.objects[key] = body
+                    return self.reply(200)
+                if key:
+                    if key not in bucket.objects:
+                        return self.reply(404, b"<Error><Code>NoSuchKey</Code></Error>")
+                    return self.reply(200, bucket.objects[key], "application/octet-stream")
+                q = parse_qs(u.query)
+                prefix = q.get("prefix", [""])[0]
+                folders = sorted({prefix + k[len(prefix):].split("/", 1)[0] + "/"
+                                  for k in bucket.objects
+                                  if k.startswith(prefix) and "/" in k[len(prefix):]})
+                xml = "<ListBucketResult><IsTruncated>false</IsTruncated>" + "".join(
+                    f"<CommonPrefixes><Prefix>{f}</Prefix></CommonPrefixes>" for f in folders
+                ) + "</ListBucketResult>"
+                self.reply(200, xml.encode())
+
+            do_GET = do_PUT = handle_any
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.endpoint = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def load_envkeep_module():
+    import importlib.machinery
+    import importlib.util
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("envkeep_under_test", ENVKEEP)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class Backup(Case):
+    def setUp(self):
+        super().setUp()
+        self.mod = load_envkeep_module()
+        self.bucket = FakeBucket(self.mod.sigv4)
+        self.addCleanup(self.bucket.stop)
+        self.m = self.machine().init()
+        self.m.env["ENVKEEP_BACKUP_SECRET"] = FakeBucket.SECRET
+        self.m.set("app/KEY", "s3cret")
+
+    def setup_backup(self, *extra):
+        return self.m.run("backup", "setup", "--endpoint", self.bucket.endpoint,
+                          "--bucket", FakeBucket.BUCKET, "--key-id", FakeBucket.KEY_ID, *extra)
+
+    def test_signature_matches_the_published_aws_example(self):
+        # "Example: GET Object" from the Amazon S3 Signature Version 4 documentation
+        empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        auth = self.mod.sigv4(
+            "GET", "examplebucket.s3.amazonaws.com", "/test.txt", "",
+            {"host": "examplebucket.s3.amazonaws.com", "range": "bytes=0-9",
+             "x-amz-content-sha256": empty, "x-amz-date": "20130524T000000Z"},
+            empty, "AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "us-east-1", "20130524T000000Z")
+        self.assertTrue(auth.endswith(
+            "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"), auth)
+
+    def test_snapshot_holds_only_ciphertext_and_restores_byte_for_byte(self):
+        self.assertEqual(self.setup_backup().returncode, 0)
+        self.assertNotIn(FakeBucket.SECRET, (self.m.cfg_dir / "config.json").read_text())
+        out = self.m.ok("backup")
+        self.assertIn("vault.age", out)
+        names = sorted(k.rsplit("/", 1)[1] for k in self.bucket.objects)
+        self.assertEqual(names, ["manifest.json", "recipients.txt", "vault.age"])
+        blob = b"".join(self.bucket.objects.values())
+        self.assertNotIn(b"s3cret", blob)
+        self.assertNotIn(b"AGE-SECRET-KEY", blob)
+        self.assertTrue(all(k.startswith("envkeep/") for k in self.bucket.objects))
+
+        snaps = self.m.ok("backup", "list").split()
+        self.assertEqual(len(snaps), 1)
+        dest = self.tmp / "restored"
+        self.m.ok("backup", "restore", "--to", str(dest))
+        self.assertEqual((dest / "vault.age").read_bytes(), (self.m.vault / "vault.age").read_bytes())
+        self.assertEqual((dest / "vault.age").stat().st_mode & 0o777, 0o600)
+        # a restore never lands on top of existing files
+        self.assertNotEqual(self.m.run("backup", "restore", "--to", str(dest)).returncode, 0)
+        # the restored vault opens with the same key
+        shutil.copy(dest / "vault.age", self.m.vault / "vault.age")
+        self.assertEqual(self.m.get("app/KEY"), "s3cret")
+
+    def test_an_unprotected_key_is_never_uploaded(self):
+        self.assertEqual(self.setup_backup("--with-key").returncode, 0)
+        r = self.m.run("backup", "--with-key")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("never", r.stderr)
+        self.assertEqual(self.bucket.objects, {})
+        out = self.m.run("backup")                 # configured to include it: skipped, said so
+        self.assertEqual(out.returncode, 0)
+        self.assertIn("left out", out.stderr)
+        self.assertFalse(any("identity" in k for k in self.bucket.objects))
+
+    def test_a_protected_key_is_uploaded_only_encrypted(self):
+        g = self.m.gui()
+        g.ok("/api/protect-key", {"passphrase": PASSPHRASE})
+        self.assertEqual(self.setup_backup("--with-key").returncode, 0)
+        self.m.ok("backup")
+        key = [v for k, v in self.bucket.objects.items() if k.endswith("identity.enc")]
+        self.assertEqual(len(key), 1)
+        self.assertTrue(key[0].startswith(b"-----BEGIN AGE ENCRYPTED FILE-----"))
+        self.assertNotIn(b"AGE-SECRET-KEY", b"".join(self.bucket.objects.values()))
+
+    def test_a_vault_that_is_not_ciphertext_is_refused(self):
+        self.assertEqual(self.setup_backup().returncode, 0)
+        (self.m.vault / "vault.age").write_text('{"secrets": {"app/KEY": "s3cret"}}')
+        r = self.m.run("backup")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("not an age-encrypted file", r.stderr)
+        self.assertEqual(self.bucket.objects, {})
+
+    def test_bad_credentials_and_tampering_are_caught(self):
+        self.m.env["ENVKEEP_BACKUP_SECRET"] = "the wrong secret"
+        r = self.setup_backup()
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("403", r.stderr)
+        self.assertNotIn("backup", self.m.config())           # nothing saved
+        self.m.env["ENVKEEP_BACKUP_SECRET"] = FakeBucket.SECRET
+        self.assertEqual(self.setup_backup().returncode, 0)
+        self.m.ok("backup")
+        victim = next(k for k in self.bucket.objects if k.endswith("vault.age"))
+        self.bucket.objects[victim] += b"x"
+        r = self.m.run("backup", "restore", "--to", str(self.tmp / "r2"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("checksum", r.stderr)
+
+    def test_the_app_can_set_up_and_run_a_backup(self):
+        self.assertEqual(self.setup_backup().returncode, 0)
+        g = self.m.gui()
+        self.assertTrue(g.ok("/api/backup")["configured"])
+        r = g.ok("/api/backup/run", {})
+        self.assertEqual(r["files"], ["recipients.txt", "vault.age"])
+        self.assertTrue(r["last"])
+        self.assertIn(("backup", r["id"], "gui"),
+                      [(e["action"], e["name"], e["source"]) for e in g.ok("/api/log")["entries"]])
+
+
 class Rotation(Case):
     def test_rotate_identity_keeps_every_secret_readable(self):
         m = self.machine().init()

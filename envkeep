@@ -779,7 +779,7 @@ def cache_index_drop(name: str):
 KC_B64 = "b64:"          # marks a value stored in the encoded form below
 
 
-def kc_set(name: str, value: str):
+def kc_set(name: str, value: str, service: str | None = None):
     """Cache one value in the Keychain.
 
     The value goes in on stdin — `security` prompts for it twice when -w is last
@@ -791,16 +791,16 @@ def kc_set(name: str, value: str):
     blob = KC_B64 + base64.b64encode(value.encode()).decode()
     subprocess.run(
         ["security", "add-generic-password", "-U",
-         "-s", KEYCHAIN_SERVICE, "-a", name,
+         "-s", service or KEYCHAIN_SERVICE, "-a", name,
          "-j", "Managed by `envkeep` CLI", "-w"],
         input=(blob + "\n") * 2, text=True, capture_output=True,
     )
 
 
-def kc_get(name: str) -> str | None:
+def kc_get(name: str, service: str | None = None) -> str | None:
     out = subprocess.run(
         ["security", "find-generic-password",
-         "-s", KEYCHAIN_SERVICE, "-a", name, "-w"],
+         "-s", service or KEYCHAIN_SERVICE, "-a", name, "-w"],
         capture_output=True, text=True,
     )
     if out.returncode != 0:
@@ -885,6 +885,338 @@ def git_commit_push(cfg: dict, message: str):
     if push.returncode != 0:
         info(f"warning: git push failed (changes committed locally): "
              f"{push.stderr.strip()}")
+
+
+# --------------------------------------------------------------------------- #
+# Offsite backup (Cloudflare R2, or any S3-compatible bucket)
+# --------------------------------------------------------------------------- #
+#
+# What leaves this Mac is only what is already encrypted:
+#
+#   vault.age       age ciphertext, readable only with a recipient's key
+#   recipients.txt  public keys
+#   identity.enc    your key, and only in its passphrase-encrypted form — an
+#                   unprotected identity.txt is never uploaded, by any flag
+#
+# Both encrypted files are checked for an age header before upload, so a file
+# that is not what it claims to be stops the backup instead of leaving it.
+# Each run writes a new timestamped snapshot; nothing is overwritten.
+#
+# The bucket's secret access key lives in the Keychain, never in config.json.
+
+BACKUP_KC_SERVICE = KEYCHAIN_SERVICE + "-backup"
+_AGE_HEADERS = (b"age-encryption.org/v1", b"-----BEGIN AGE ENCRYPTED FILE-----")
+
+
+def sigv4(method: str, host: str, path: str, query: str, headers: dict,
+          payload_hash: str, key_id: str, secret: str, region: str,
+          amz_date: str, service: str = "s3") -> str:
+    """The AWS Signature Version 4 `Authorization` header for one request.
+
+    `headers` are the headers to sign, lower-case names; `path` and `query`
+    are already URI-encoded. Kept free of I/O so it can be checked against
+    AWS's published example.
+    """
+    def h(key: bytes, msg: str) -> bytes:
+        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+
+    names = sorted(headers)
+    signed = ";".join(names)
+    canonical = "\n".join([
+        method, path, query,
+        "".join(f"{n}:{' '.join(str(headers[n]).split())}\n" for n in names),
+        signed, payload_hash])
+    day = amz_date[:8]
+    scope = f"{day}/{region}/{service}/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope,
+                         hashlib.sha256(canonical.encode()).hexdigest()])
+    key = h(h(h(h(("AWS4" + secret).encode(), day), region), service), "aws4_request")
+    sig = hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest()
+    return (f"AWS4-HMAC-SHA256 Credential={key_id}/{scope}, "
+            f"SignedHeaders={signed}, Signature={sig}")
+
+
+def backup_settings(cfg: dict) -> dict:
+    b = cfg.get("backup") or {}
+    if not (b.get("endpoint") and b.get("bucket") and b.get("key_id")):
+        raise ValueError("offsite backup is not set up — run `envkeep backup setup`")
+    return b
+
+
+def backup_secret(b: dict) -> str:
+    secret = os.environ.get("ENVKEEP_BACKUP_SECRET") or kc_get(b["key_id"], BACKUP_KC_SERVICE)
+    if not secret:
+        raise ValueError("the bucket's secret access key is not in the Keychain — "
+                         "run `envkeep backup setup` again")
+    return secret
+
+
+def _s3(b: dict, secret: str, method: str, key: str = "", query: dict | None = None,
+        body: bytes = b"") -> bytes:
+    """One signed request to the bucket. Raises ValueError with the server's
+    own explanation on failure."""
+    import urllib.error
+    import urllib.request
+    from urllib.parse import quote, urlparse
+    from datetime import timezone
+    u = urlparse(b["endpoint"].rstrip("/"))
+    if u.scheme != "https" and u.hostname not in ("127.0.0.1", "localhost", "::1"):
+        raise ValueError("the backup endpoint must be https")
+    path = u.path + "/" + quote(b["bucket"], safe="-_.~")
+    if key:
+        path += "/" + quote(key, safe="/-_.~")
+    qs = "&".join(f"{quote(k, safe='-_.~')}={quote(str(v), safe='-_.~')}"
+                  for k, v in sorted((query or {}).items()))
+    amz = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    digest = hashlib.sha256(body).hexdigest()
+    signed = {"host": u.netloc, "x-amz-content-sha256": digest, "x-amz-date": amz}
+    req = urllib.request.Request(
+        f"{u.scheme}://{u.netloc}{path}" + (f"?{qs}" if qs else ""),
+        data=body if method == "PUT" else None, method=method)
+    req.add_header("x-amz-content-sha256", digest)
+    req.add_header("x-amz-date", amz)
+    req.add_header("Authorization", sigv4(method, u.netloc, path, qs, signed, digest,
+                                          b["key_id"], secret, b.get("region", "auto"), amz))
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode(errors="replace")
+        e.close()
+        code = re.search(r"<Code>([^<]+)</Code>", detail)
+        msg = re.search(r"<Message>([^<]+)</Message>", detail)
+        why = " — ".join(x.group(1) for x in (code, msg) if x) or detail[:200].strip()
+        hint = ""
+        if e.code in (401, 403):
+            hint = " Check the access key, its secret, and that the token may read and write this bucket."
+        elif e.code == 404 and not key:
+            hint = " Check the bucket name and the account ID."
+        raise ValueError(f"the bucket refused the request ({e.code}{': ' + why if why else ''}).{hint}")
+    except (urllib.error.URLError, OSError) as e:
+        raise ValueError(f"could not reach the bucket: {getattr(e, 'reason', e)}")
+
+
+def _require_age(path: Path, what: str) -> bytes:
+    data = path.read_bytes()
+    if not data.startswith(_AGE_HEADERS):
+        raise ValueError(f"{what} ({path}) is not an age-encrypted file — refusing to upload it")
+    return data
+
+
+def backup_configure(cfg: dict, *, account: str = "", bucket: str, key_id: str,
+                     secret: str | None, prefix: str = "envkeep/", endpoint: str = "",
+                     with_key: bool = False):
+    """Save the bucket settings and prove they work before trusting them."""
+    endpoint = endpoint or (f"https://{account.strip()}.r2.cloudflarestorage.com" if account else "")
+    if not endpoint or not bucket.strip() or not key_id.strip():
+        raise ValueError("an account ID, a bucket name and an access key ID are all required")
+    prefix = prefix.strip().strip("/")
+    b = {"endpoint": endpoint.rstrip("/"), "bucket": bucket.strip(), "key_id": key_id.strip(),
+         "prefix": (prefix + "/") if prefix else "", "with_key": bool(with_key)}
+    old = cfg.get("backup") or {}
+    for keep in ("last", "last_id"):
+        if keep in old:
+            b[keep] = old[keep]
+    secret = secret or os.environ.get("ENVKEEP_BACKUP_SECRET") or \
+        (kc_get(b["key_id"], BACKUP_KC_SERVICE) if old.get("key_id") == b["key_id"] else None)
+    if not secret:
+        raise ValueError("the secret access key is required")
+    _s3(b, secret, "GET", query={"list-type": "2", "max-keys": "1", "prefix": b["prefix"]})
+    if not os.environ.get("ENVKEEP_BACKUP_SECRET"):
+        kc_set(b["key_id"], secret, BACKUP_KC_SERVICE)
+        if kc_get(b["key_id"], BACKUP_KC_SERVICE) != secret:
+            raise ValueError("could not store the secret access key in the Keychain")
+    cfg["backup"] = b
+    save_config(cfg)
+    return b
+
+
+def backup_run(cfg: dict, with_key: bool | None = None, source: str = "cli") -> dict:
+    """Upload one snapshot. -> {id, files, key, note}"""
+    from datetime import timezone
+    b = backup_settings(cfg)
+    secret = backup_secret(b)
+    vf = vault_file(cfg)
+    if not vf.exists():
+        raise ValueError(f"there is no vault to back up at {vf}")
+    files = {"vault.age": _require_age(vf, "the vault")}
+    rf = recipients_file(cfg)
+    if rf.exists():
+        files["recipients.txt"] = rf.read_bytes()
+
+    asked = with_key is True
+    want_key = b.get("with_key", False) if with_key is None else with_key
+    note = ""
+    if want_key:
+        problem = None
+        if not key_protected(cfg) or not ENC_IDENTITY.exists():
+            problem = ("your key has no passphrase, and an unprotected key is never "
+                       "uploaded. Set one with `envkeep protect-key`")
+        elif _is_legacy_enc(ENC_IDENTITY):
+            problem = ("your key file still uses the old openssl format. Unlock once "
+                       "(`envkeep unlock`) to upgrade it")
+        if problem and asked:
+            raise ValueError(problem + ", then back up again.")
+        if problem:
+            note = "The key was left out: " + problem + "."
+        else:
+            files["identity.enc"] = _require_age(ENC_IDENTITY, "the encrypted key")
+
+    now = datetime.now(timezone.utc)
+    snap = now.strftime("%Y%m%dT%H%M%SZ")
+    manifest = {"envkeep": __version__, "created": now.isoformat(timespec="seconds"),
+                "includes_key": "identity.enc" in files,
+                "files": {n: {"bytes": len(d), "sha256": hashlib.sha256(d).hexdigest()}
+                          for n, d in files.items()}}
+    base = f"{b.get('prefix', '')}{snap}/"
+    for name, data in files.items():
+        _s3(b, secret, "PUT", base + name, body=data)
+    # written last: a snapshot with a manifest is a snapshot that finished
+    _s3(b, secret, "PUT", base + "manifest.json", body=json.dumps(manifest, indent=2).encode())
+    b["last"], b["last_id"] = manifest["created"], snap
+    cfg["backup"] = b
+    save_config(cfg)
+    log_access(cfg, "backup", snap, source)
+    return {"id": snap, "files": sorted(files), "key": manifest["includes_key"], "note": note}
+
+
+def backup_list(cfg: dict) -> list:
+    """Snapshot ids in the bucket, oldest first."""
+    import xml.etree.ElementTree as ET
+    b = backup_settings(cfg)
+    secret = backup_secret(b)
+    prefix, out, token = b.get("prefix", ""), [], None
+    while True:
+        q = {"list-type": "2", "delimiter": "/", "prefix": prefix}
+        if token:
+            q["continuation-token"] = token
+        root = ET.fromstring(_s3(b, secret, "GET", query=q))
+        text = {}
+        for el in root.iter():
+            tag = el.tag.rsplit("}", 1)[-1]
+            if tag == "Prefix" and el.text and el.text != prefix:
+                out.append(el.text[len(prefix):].strip("/"))
+            elif tag in ("IsTruncated", "NextContinuationToken"):
+                text[tag] = el.text or ""
+        if text.get("IsTruncated") != "true" or not text.get("NextContinuationToken"):
+            break
+        token = text["NextContinuationToken"]
+    return sorted(set(out))
+
+
+def backup_restore(cfg: dict, dest: Path, snapshot: str | None = None) -> dict:
+    """Download a snapshot into an empty folder and verify every file. It never
+    writes over the live vault — putting the files in place is a deliberate,
+    separate step."""
+    b = backup_settings(cfg)
+    secret = backup_secret(b)
+    if not snapshot:
+        snaps = backup_list(cfg)
+        if not snaps:
+            raise ValueError("there are no snapshots in the bucket yet")
+        snapshot = snaps[-1]
+    if dest.exists() and any(dest.iterdir()):
+        raise ValueError(f"{dest} is not empty — restore into a new folder")
+    base = f"{b.get('prefix', '')}{snapshot}/"
+    try:
+        manifest = json.loads(_s3(b, secret, "GET", base + "manifest.json"))
+    except json.JSONDecodeError:
+        raise ValueError(f"snapshot {snapshot} has a damaged manifest")
+    dest.mkdir(parents=True, exist_ok=True)
+    dest.chmod(0o700)
+    for name, info_ in manifest.get("files", {}).items():
+        if "/" in name or name.startswith("."):
+            raise ValueError(f"snapshot {snapshot} lists an unexpected file name")
+        data = _s3(b, secret, "GET", base + name)
+        if hashlib.sha256(data).hexdigest() != info_.get("sha256"):
+            raise ValueError(f"{name} in snapshot {snapshot} does not match its checksum — "
+                             f"nothing was kept from it")
+        out = dest / name
+        out.write_bytes(data)
+        out.chmod(0o600)
+    return {"id": snapshot, "files": sorted(manifest.get("files", {})),
+            "key": bool(manifest.get("includes_key")), "created": manifest.get("created", "")}
+
+
+def backup_status(cfg: dict) -> dict:
+    b = cfg.get("backup") or {}
+    ready = bool(b.get("endpoint") and b.get("bucket") and b.get("key_id"))
+    return {"configured": ready, "endpoint": b.get("endpoint", ""), "bucket": b.get("bucket", ""),
+            "key_id": b.get("key_id", ""), "prefix": b.get("prefix", ""),
+            "with_key": bool(b.get("with_key")), "last": b.get("last", ""),
+            "last_id": b.get("last_id", ""), "key_protected": key_protected(cfg)}
+
+
+def _backup_cli(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except ValueError as e:
+        die(str(e))
+
+
+def cmd_backup(args):
+    """Upload an encrypted snapshot of the vault to the configured bucket."""
+    cfg = require_config()
+    with_key = True if args.with_key else (False if args.no_key else None)
+    r = _backup_cli(backup_run, cfg, with_key)
+    print(f"✓ Backed up snapshot {r['id']}  ({', '.join(r['files'])})")
+    if r["note"]:
+        info("  " + r["note"])
+    if not r["key"]:
+        info("  The key is not in this snapshot. Without your key (or a teammate's), "
+             "a restored vault cannot be opened — keep a copy of the key somewhere safe.")
+
+
+def cmd_backup_setup(args):
+    cfg = require_config()
+    piped = None
+    if not sys.stdin.isatty():
+        piped = sys.stdin.read()
+    secret = None
+    if piped or not os.environ.get("ENVKEEP_BACKUP_SECRET"):
+        secret = read_secret_value(
+            "backup setup", "the bucket's secret access key",
+            "printf '%s' \"$R2_SECRET\" | envkeep backup setup --account … --bucket … --key-id …",
+            None, piped)
+    b = _backup_cli(backup_configure, cfg, account=args.account or "", bucket=args.bucket,
+                    key_id=args.key_id, secret=secret, prefix=args.prefix,
+                    endpoint=args.endpoint or "", with_key=args.with_key)
+    print(f"✓ Backup is set up: bucket {b['bucket']} at {b['endpoint']}")
+    print("  The secret access key is in your Keychain, not in config.json.")
+    print("  Run `envkeep backup` to take the first snapshot.")
+
+
+def cmd_backup_list(args):
+    cfg = require_config()
+    snaps = _backup_cli(backup_list, cfg)
+    if not snaps:
+        info("(no snapshots yet — run `envkeep backup`)")
+    for s in snaps:
+        print(s)
+
+
+def cmd_backup_restore(args):
+    cfg = require_config()
+    dest = Path(args.to).expanduser()
+    r = _backup_cli(backup_restore, cfg, dest, args.snapshot)
+    print(f"✓ Restored snapshot {r['id']} into {dest}  ({', '.join(r['files'])})")
+    print("  Every file matched its checksum. Nothing in your live vault was changed.")
+    print(f"  To use it: copy vault.age and recipients.txt into {vault_dir(cfg)}")
+    if r["key"]:
+        print(f"  and identity.enc into {CONFIG_DIR}, then run `envkeep unlock`.")
+
+
+def cmd_backup_status(args):
+    cfg = require_config()
+    s = backup_status(cfg)
+    if not s["configured"]:
+        print("Offsite backup is not set up. Run `envkeep backup setup --help`.")
+        return
+    print(f"bucket    {s['bucket']}")
+    print(f"endpoint  {s['endpoint']}")
+    print(f"prefix    {s['prefix'] or '(none)'}")
+    print(f"key       {'included, passphrase-encrypted' if s['with_key'] and s['key_protected'] else 'not included'}")
+    print(f"last      {s['last'] or 'never'}")
 
 
 # --------------------------------------------------------------------------- #
@@ -2300,6 +2632,9 @@ def cmd_gui(args):
                          "fields": secret_fields(entry),
                          "tags": secret_tags(entry)}))
                     return
+                if path == "/api/backup":
+                    self._send(200, json.dumps(backup_status(cfg)))
+                    return
                 if path == "/api/log":
                     q = parse_qs(urlparse(self.path).query)
                     try:
@@ -2393,6 +2728,19 @@ def cmd_gui(args):
                     git_commit_push(cfg, f"set {name} (gui)")
                     log_access(cfg, "update" if existed else "add", name, "gui")
                     self._send(200, json.dumps({"ok": True}))
+                    return
+                if path == "/api/backup/setup":
+                    backup_configure(
+                        cfg, account=payload.get("account") or "",
+                        bucket=payload.get("bucket") or "",
+                        key_id=payload.get("key_id") or "",
+                        secret=payload.get("secret") or None,
+                        with_key=bool(payload.get("with_key")))
+                    self._send(200, json.dumps(backup_status(cfg)))
+                    return
+                if path == "/api/backup/run":
+                    r = backup_run(cfg, source="gui")
+                    self._send(200, json.dumps({**r, **backup_status(cfg)}))
                     return
                 if path == "/api/rename":
                     old = payload.get("from") or ""
@@ -2988,7 +3336,7 @@ const S={
   mode:'view',             // view | edit | new
   data:null,               // /api/list
   open:{},                 // name -> {d:reveal payload, value:bool, fields:{k:bool}, until:ms, timer}
-  settings:null, log:null, totpSetup:null,
+  settings:null, log:null, totpSetup:null, backup:null, backupEdit:false,
 };
 let bioUntil=0;
 
@@ -3426,7 +3774,7 @@ const ACT={get:'Read',reveal:'Revealed',add:'Added',update:'Changed',remove:'Del
   note:'Note changed',tag:'Tags changed',rename:'Renamed',import:'Imported',lock:'Locked',unlock:'Unlocked',
   autolock:'Auto-locked',sync:'Synced','add-member':'Member added','remove-member':'Member removed',
   'rotate-identity':'Key rotated','protect-key':'Passphrase set','unprotect-key':'Passphrase removed',
-  '2fa-enable':'2FA turned on','2fa-disable':'2FA turned off',env:'Project loaded',show:'Inspected'};
+  '2fa-enable':'2FA turned on','2fa-disable':'2FA turned off',env:'Project loaded',show:'Inspected',backup:'Backed up'};
 const ACT_W=new Set(['add','update','field','note','tag','rename','import','add-member','rotate-identity','protect-key','2fa-enable']);
 const ACT_D=new Set(['remove','remove-member','unprotect-key','2fa-disable']);
 function renderActivity(){
@@ -3486,6 +3834,7 @@ async function applyLevel(v){
     await loadSettings();}catch(e){fail(e);}
 }
 async function loadSettings(){S.settings=await api('/api/settings');
+  try{S.backup=await api('/api/backup');}catch(e){S.backup=null;}
   try{S.data=await api('/api/list');}catch(e){}
   if(S.view==='settings')render();}
 function renderSettings(){
@@ -3585,8 +3934,55 @@ function renderSettings(){
     opt('Appearance','Follow macOS, or pick one.',
       seg([['auto','Auto'],['light','Light'],['dark','Dark']],theme,v=>{localStorage.setItem('envkeep-theme',v);applyTheme();render();})));
 
-  body.append(h('div',{class:'settings'},protection,tf,kp,team,here));
+  body.append(h('div',{class:'settings'},protection,tf,kp,backupSection(j),team,here));
   return pane;
+}
+
+function backupSection(j){
+  const b=S.backup||{configured:false};
+  const sec=h('section',null,h('h2',null,'Offsite backup',h('span',{class:'state'+(b.configured?' on':'')},b.configured?'On':'Off')),
+    h('p',{class:'lede'},'Copies the encrypted vault to a Cloudflare R2 bucket you own. Only encrypted files leave this Mac, and every backup is a new snapshot.'));
+  if(b.configured&&!S.backupEdit){
+    const when=b.last?new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(new Date(b.last)):'Never';
+    const keyLine=b.with_key&&b.key_protected?'Included, encrypted with your passphrase'
+      :b.with_key?'Left out until your key has a passphrase':'Not included';
+    const btn=h('button',{class:'btn primary',onclick:async()=>{
+      btn.disabled=true;btn.textContent='Backing up…';
+      try{const r=await api('/api/backup/run',{});S.backup=r;
+        toast(r.note?'Backed up. '+r.note:'Backed up snapshot '+r.id,r.note?'warn':undefined);}
+      catch(e){fail(e);}
+      render();}},'Back up now');
+    sec.append(h('div',{class:'kv'},
+      [['Bucket',b.bucket],['Last backup',when],['Your key',keyLine]].map(([k,v])=>
+        h('div',{class:'cmd'},h('span',{class:'what'},k),h('code',{title:v},v)))),
+      h('div',{class:'inline'},btn,h('button',{class:'btn quiet',onclick:()=>{S.backupEdit=true;render();}},'Change bucket')),
+      b.with_key&&b.key_protected?null:h('p',{class:'hint'},'Without your key, a restored vault cannot be opened. Keep a copy of the key somewhere safe, or set a passphrase and include it here.'),
+      h('p',{class:'hint'},'Restore with envkeep backup restore --to a-new-folder.'));
+    return sec;
+  }
+  const f=(ph,label,type)=>h('input',{class:'field mono',placeholder:ph,'aria-label':label,type:type||'text',autocomplete:'off',spellcheck:false});
+  const account=f('Cloudflare account ID','Cloudflare account ID'),bucket=f('Bucket name','Bucket name'),
+    keyId=f('Access key ID','Access key ID'),secret=f('Secret access key','Secret access key','password');
+  if(b.configured){bucket.value=b.bucket;keyId.value=b.key_id;
+    const m=/^https:\/\/([^.]+)\.r2\.cloudflarestorage\.com/.exec(b.endpoint||'');if(m)account.value=m[1];}
+  let withKey=!!b.with_key&&j.key_protected;
+  const sw=toggle(withKey,v=>{withKey=v;},'Include my key');
+  if(!j.key_protected)sw.querySelector('input').disabled=true;
+  const go=h('button',{class:'btn primary',onclick:async()=>{
+    if(!account.value.trim()||!bucket.value.trim()||!keyId.value.trim()||!secret.value){
+      toast('Fill in the account ID, bucket, access key ID and secret','bad');return;}
+    go.disabled=true;go.textContent='Checking the bucket…';
+    try{S.backup=await api('/api/backup/setup',{account:account.value.trim(),bucket:bucket.value.trim(),
+        key_id:keyId.value.trim(),secret:secret.value,with_key:withKey});
+      S.backupEdit=false;toast('Connected to '+S.backup.bucket);}
+    catch(e){fail(e);}
+    render();}},'Connect bucket');
+  sec.append(h('div',{class:'two',style:'margin-bottom:8px'},account,bucket),
+    h('div',{class:'two',style:'margin-bottom:10px'},keyId,secret),
+    opt('Include my key','Uploads the key only in its passphrase-encrypted form'+(j.key_protected?'.':'. Set a passphrase above to turn this on.'),sw),
+    h('div',{class:'inline'},go,b.configured?h('button',{class:'btn quiet',onclick:()=>{S.backupEdit=false;render();}},'Cancel'):null),
+    h('p',{class:'hint'},'Create the bucket and an R2 API token limited to it in the Cloudflare dashboard. The secret is stored in your Keychain.'));
+  return sec;
 }
 
 /* ---------- lock ---------- */
@@ -3797,6 +4193,40 @@ def build_parser() -> argparse.ArgumentParser:
                    help="DISCOURAGED: value inline (exposed on argv). Pipe it "
                         "on stdin instead.")
     s.set_defaults(func=cmd_set)
+
+    s = sub.add_parser(
+        "backup", help="upload an encrypted snapshot to Cloudflare R2",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="only ciphertext is uploaded: vault.age, recipients.txt and, with\n"
+               "--with-key, your passphrase-encrypted key. An unprotected key is\n"
+               "never uploaded.\n\n"
+               "  envkeep backup setup --account ID --bucket NAME --key-id ID\n"
+               "  envkeep backup                  take a snapshot\n"
+               "  envkeep backup list             snapshots in the bucket\n"
+               "  envkeep backup restore --to DIR download + verify the latest\n"
+               "  envkeep backup status\n")
+    s.add_argument("--with-key", action="store_true",
+                   help="include your passphrase-encrypted key in this snapshot")
+    s.add_argument("--no-key", action="store_true", help="leave the key out of this snapshot")
+    s.set_defaults(func=cmd_backup)
+    bsub = s.add_subparsers(dest="backup_cmd", metavar="")
+    b = bsub.add_parser("setup", help="connect a bucket (secret access key on stdin)")
+    b.add_argument("--account", help="Cloudflare account ID")
+    b.add_argument("--bucket", required=True)
+    b.add_argument("--key-id", required=True, help="R2 access key ID")
+    b.add_argument("--prefix", default="envkeep/", help="folder inside the bucket")
+    b.add_argument("--endpoint", help="S3 endpoint, for a bucket that is not on R2")
+    b.add_argument("--with-key", action="store_true",
+                   help="include the passphrase-encrypted key in every snapshot")
+    b.set_defaults(func=cmd_backup_setup)
+    b = bsub.add_parser("list", help="list snapshots")
+    b.set_defaults(func=cmd_backup_list)
+    b = bsub.add_parser("restore", help="download and verify a snapshot into a folder")
+    b.add_argument("--to", required=True, metavar="DIR", help="an empty or new folder")
+    b.add_argument("--snapshot", help="snapshot id (default: the latest)")
+    b.set_defaults(func=cmd_backup_restore)
+    b = bsub.add_parser("status", help="show the backup settings and the last run")
+    b.set_defaults(func=cmd_backup_status)
 
     s = sub.add_parser("mv", help="rename a secret or move it to another project")
     s.add_argument("old", metavar="NAME")

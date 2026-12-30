@@ -389,7 +389,7 @@ const S={
   mode:'view',             // view | edit | new
   data:null,               // /api/list
   open:{},                 // name -> {d:reveal payload, value:bool, fields:{k:bool}, until:ms, timer}
-  settings:null, log:null, totpSetup:null,
+  settings:null, log:null, totpSetup:null, backup:null, backupEdit:false,
 };
 let bioUntil=0;
 
@@ -827,7 +827,7 @@ const ACT={get:'Read',reveal:'Revealed',add:'Added',update:'Changed',remove:'Del
   note:'Note changed',tag:'Tags changed',rename:'Renamed',import:'Imported',lock:'Locked',unlock:'Unlocked',
   autolock:'Auto-locked',sync:'Synced','add-member':'Member added','remove-member':'Member removed',
   'rotate-identity':'Key rotated','protect-key':'Passphrase set','unprotect-key':'Passphrase removed',
-  '2fa-enable':'2FA turned on','2fa-disable':'2FA turned off',env:'Project loaded',show:'Inspected'};
+  '2fa-enable':'2FA turned on','2fa-disable':'2FA turned off',env:'Project loaded',show:'Inspected',backup:'Backed up'};
 const ACT_W=new Set(['add','update','field','note','tag','rename','import','add-member','rotate-identity','protect-key','2fa-enable']);
 const ACT_D=new Set(['remove','remove-member','unprotect-key','2fa-disable']);
 function renderActivity(){
@@ -887,6 +887,7 @@ async function applyLevel(v){
     await loadSettings();}catch(e){fail(e);}
 }
 async function loadSettings(){S.settings=await api('/api/settings');
+  try{S.backup=await api('/api/backup');}catch(e){S.backup=null;}
   try{S.data=await api('/api/list');}catch(e){}
   if(S.view==='settings')render();}
 function renderSettings(){
@@ -986,8 +987,55 @@ function renderSettings(){
     opt('Appearance','Follow macOS, or pick one.',
       seg([['auto','Auto'],['light','Light'],['dark','Dark']],theme,v=>{localStorage.setItem('envkeep-theme',v);applyTheme();render();})));
 
-  body.append(h('div',{class:'settings'},protection,tf,kp,team,here));
+  body.append(h('div',{class:'settings'},protection,tf,kp,backupSection(j),team,here));
   return pane;
+}
+
+function backupSection(j){
+  const b=S.backup||{configured:false};
+  const sec=h('section',null,h('h2',null,'Offsite backup',h('span',{class:'state'+(b.configured?' on':'')},b.configured?'On':'Off')),
+    h('p',{class:'lede'},'Copies the encrypted vault to a Cloudflare R2 bucket you own. Only encrypted files leave this Mac, and every backup is a new snapshot.'));
+  if(b.configured&&!S.backupEdit){
+    const when=b.last?new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(new Date(b.last)):'Never';
+    const keyLine=b.with_key&&b.key_protected?'Included, encrypted with your passphrase'
+      :b.with_key?'Left out until your key has a passphrase':'Not included';
+    const btn=h('button',{class:'btn primary',onclick:async()=>{
+      btn.disabled=true;btn.textContent='Backing up…';
+      try{const r=await api('/api/backup/run',{});S.backup=r;
+        toast(r.note?'Backed up. '+r.note:'Backed up snapshot '+r.id,r.note?'warn':undefined);}
+      catch(e){fail(e);}
+      render();}},'Back up now');
+    sec.append(h('div',{class:'kv'},
+      [['Bucket',b.bucket],['Last backup',when],['Your key',keyLine]].map(([k,v])=>
+        h('div',{class:'cmd'},h('span',{class:'what'},k),h('code',{title:v},v)))),
+      h('div',{class:'inline'},btn,h('button',{class:'btn quiet',onclick:()=>{S.backupEdit=true;render();}},'Change bucket')),
+      b.with_key&&b.key_protected?null:h('p',{class:'hint'},'Without your key, a restored vault cannot be opened. Keep a copy of the key somewhere safe, or set a passphrase and include it here.'),
+      h('p',{class:'hint'},'Restore with envkeep backup restore --to a-new-folder.'));
+    return sec;
+  }
+  const f=(ph,label,type)=>h('input',{class:'field mono',placeholder:ph,'aria-label':label,type:type||'text',autocomplete:'off',spellcheck:false});
+  const account=f('Cloudflare account ID','Cloudflare account ID'),bucket=f('Bucket name','Bucket name'),
+    keyId=f('Access key ID','Access key ID'),secret=f('Secret access key','Secret access key','password');
+  if(b.configured){bucket.value=b.bucket;keyId.value=b.key_id;
+    const m=/^https:\/\/([^.]+)\.r2\.cloudflarestorage\.com/.exec(b.endpoint||'');if(m)account.value=m[1];}
+  let withKey=!!b.with_key&&j.key_protected;
+  const sw=toggle(withKey,v=>{withKey=v;},'Include my key');
+  if(!j.key_protected)sw.querySelector('input').disabled=true;
+  const go=h('button',{class:'btn primary',onclick:async()=>{
+    if(!account.value.trim()||!bucket.value.trim()||!keyId.value.trim()||!secret.value){
+      toast('Fill in the account ID, bucket, access key ID and secret','bad');return;}
+    go.disabled=true;go.textContent='Checking the bucket…';
+    try{S.backup=await api('/api/backup/setup',{account:account.value.trim(),bucket:bucket.value.trim(),
+        key_id:keyId.value.trim(),secret:secret.value,with_key:withKey});
+      S.backupEdit=false;toast('Connected to '+S.backup.bucket);}
+    catch(e){fail(e);}
+    render();}},'Connect bucket');
+  sec.append(h('div',{class:'two',style:'margin-bottom:8px'},account,bucket),
+    h('div',{class:'two',style:'margin-bottom:10px'},keyId,secret),
+    opt('Include my key','Uploads the key only in its passphrase-encrypted form'+(j.key_protected?'.':'. Set a passphrase above to turn this on.'),sw),
+    h('div',{class:'inline'},go,b.configured?h('button',{class:'btn quiet',onclick:()=>{S.backupEdit=false;render();}},'Cancel'):null),
+    h('p',{class:'hint'},'Create the bucket and an R2 API token limited to it in the Cloudflare dashboard. The secret is stored in your Keychain.'));
+  return sec;
 }
 
 /* ---------- lock ---------- */

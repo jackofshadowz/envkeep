@@ -48,6 +48,7 @@ So you can just tell your coding agent:
 | ⛔ **Decrypt-on-demand** | No plaintext cache by default; optional Keychain cache + one-click **Lock**. |
 | 📥 **Import** | `envkeep import ./my-app` scans `.env` files and pulls them in (dry-run first). |
 | 📜 **Audit log** | Every read/write is logged — names only, never values. Browse it in the app under Activity. |
+| ☁️ **Offsite backup** | `envkeep backup` copies the encrypted vault to a Cloudflare R2 bucket you own. Only ciphertext is uploaded. |
 | 👥 **Team-ready** | Share the encrypted vault via a private git repo; add members by public key. |
 | 🪶 **Zero dependencies** | Pure Python 3 stdlib + `age`. No pip, no server, no database. |
 
@@ -159,6 +160,7 @@ envkeep pubkey | members | add-member alice age1…
 envkeep remove-member alice              # revoke a member + re-encrypt
 envkeep rotate-identity                  # new vault key + re-encrypt (key rotation)
 envkeep gui                              # the same UI in your browser
+envkeep backup [setup|list|restore|status]   # encrypted offsite backup (see below)
 
 # security
 envkeep protect-key      # encrypt the vault key with a passphrase
@@ -185,6 +187,38 @@ App shortcuts: **⌘K** palette, **/** search, **↑ ↓** move through the list
 re-encrypts the vault for everyone who remains. `envkeep rotate-identity` issues you a
 brand-new key and re-encrypts — use it if your key may be exposed. After either, rotate
 the secret *values* a departed member knew.
+
+## ☁️ Offsite backup
+
+Keep an encrypted copy of the vault in a Cloudflare R2 bucket (or any S3-compatible
+bucket, with `--endpoint`). Set it up in **Settings → Offsite backup**, or:
+
+```bash
+# in the Cloudflare dashboard: create a bucket, then an R2 API token limited to it
+printf '%s' "$R2_SECRET" | envkeep backup setup --account <account-id> \
+    --bucket envkeep-backups --key-id <access-key-id> [--with-key]
+envkeep backup                        # take a snapshot
+envkeep backup list                   # snapshots in the bucket
+envkeep backup restore --to ./restored   # download + verify the latest
+envkeep backup status
+```
+
+What is uploaded, and nothing else:
+
+| File | What it is |
+|---|---|
+| `vault.age` | age ciphertext. Useless without a recipient's key. |
+| `recipients.txt` | public keys |
+| `identity.enc` | your key, **only** with `--with-key` and **only** in its passphrase-encrypted form |
+
+- An unprotected key is never uploaded. `--with-key` without a passphrase on the key is an error.
+- Both encrypted files are checked for an age header before upload; anything else stops the backup.
+- Every run is a new timestamped snapshot. Nothing is overwritten, and pruning is left to an R2 lifecycle rule.
+- `restore` downloads into an empty folder, checks every file against the snapshot's SHA-256, and never touches the live vault.
+- The bucket's secret access key is kept in the Keychain, not in `config.json`.
+- A vault backup is only as useful as your access to a key that opens it. Either include the passphrase-encrypted key, or keep the key somewhere else you trust.
+
+To back up on a schedule, run `envkeep backup` from `launchd` or `cron`.
 
 ## 🔒 Security
 
