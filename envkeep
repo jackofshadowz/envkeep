@@ -2235,15 +2235,23 @@ def cmd_lock(args):
     except Locked:
         pass                      # locked key: the index is all we can go on
     cache_stamp_clear()
+    # Only a person can hold the vault shut. From a terminal (or the app's Lock
+    # button) Lock pauses automatic unlocking until someone unlocks again; from
+    # an agent's shell it closes the session and the next read reopens it, so
+    # one agent can never lock the others out.
+    held = have_tty() or not auto_unlock_on(cfg)
     if key_protected(cfg):
-        manual_lock(cfg)
+        manual_lock(cfg) if held else clear_session()
     log_access(cfg, "lock", f"{n} cached")
     msg = f"✓ Locked — purged {n} decrypted secret(s) from the Keychain."
-    if key_protected(cfg):
+    if key_protected(cfg) and held:
         msg += " Vault key re-locked (passphrase required)."
         if auto_unlock_on(cfg):
             msg += (" Automatic unlocking is paused until you unlock with the "
                     "passphrase.")
+    elif key_protected(cfg):
+        msg += (" The session is closed; the key reopens by itself on the next "
+                "read. To hold it shut, lock from a terminal or the app.")
     print(msg)
 
 

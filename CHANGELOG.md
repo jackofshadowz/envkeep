@@ -8,7 +8,8 @@ Agents first: nothing in the read path waits for a person.
   environment. Nothing is printed or written to disk.
 - `envkeep unlock --remember` (Settings → Unlock by itself) keeps the passphrase in the
   login Keychain, so a passphrase-protected key no longer stops non-interactive callers.
-  Lock pauses it until someone unlocks with the passphrase.
+  Lock from the app or a terminal pauses it until someone unlocks with the passphrase;
+  a lock from a non-interactive shell cannot hold the vault shut.
 - Deleted secrets can be restored for 30 days (`envkeep undelete`, Recently deleted in
   the app). `rm --purge` skips that.
 - The last five values of each secret are kept (`envkeep history`, `get --previous N`).

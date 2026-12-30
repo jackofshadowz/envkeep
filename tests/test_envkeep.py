@@ -1071,7 +1071,9 @@ class AutomaticUnlock(Case):
 
     def test_lock_holds_until_a_person_unlocks(self):
         self.g.ok("/api/auto-unlock", {"on": True, "passphrase": PASSPHRASE})
-        self.m.ok("lock")
+        self.m.ok("lock")                      # an agent's shell: cannot hold it shut
+        self.assertEqual(self.m.get("app/KEY"), "s3cret")
+        self.g.ok("/api/lock", {})             # a person, in the app
         self.assertNotEqual(self.m.run("get", "app/KEY").returncode, 0)
         self.assertTrue(self.g.ok("/api/status")["key_locked"])
         self.assertIn("passphrase-locked", self.m.run("ping").stdout + self.m.run("ping").stderr)
