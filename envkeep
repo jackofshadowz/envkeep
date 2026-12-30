@@ -942,7 +942,7 @@ KC_B64 = "b64:"          # marks a value stored in the encoded form below
 def kc_set(name: str, value: str, service: str | None = None):
     """Cache one value in the Keychain.
 
-    The value goes in on stdin — `security` prompts for it twice when -w is last
+    The value goes in on stdin — `security` asks for it twice when -w is last
     — instead of as an argv element, where any local process could read it out
     of `ps`. It is base64'd first because that prompt is line-based: encoding is
     what keeps multi-line secrets (PEM keys, service-account JSON) and values
@@ -956,6 +956,9 @@ def kc_set(name: str, value: str, service: str | None = None):
          "-s", service or KEYCHAIN_SERVICE, "-a", name,
          "-j", "Managed by `envkeep` CLI", "-w"],
         input=(blob + "\n") * 2, text=True, capture_output=True,
+        # In a terminal, `security` ignores stdin and asks the terminal instead
+        # ("password data for new item:"). Its own session has no terminal to ask.
+        start_new_session=True,
     )
 
 

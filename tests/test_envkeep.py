@@ -808,6 +808,24 @@ class KeychainCache(Case):
         self.assertIsNone(self.cached("app/MOVED"))
         self.assertEqual(self.m.get("app/MOVED"), "v2")  # falls back to the vault
 
+    def test_storing_a_value_from_a_real_terminal_does_not_prompt(self):
+        # `security` asks the terminal for the value when it has one, which left
+        # `envkeep unlock --remember` hanging at "password data for new item:"
+        code = ("import importlib.machinery as m, importlib.util as u, sys;"
+                "sys.dont_write_bytecode = True;"
+                f"l = m.SourceFileLoader('ek', {ENVKEEP!r});"
+                "mod = u.module_from_spec(u.spec_from_loader('ek', l)); l.exec_module(mod);"
+                "mod.kc_set('from-a-tty', 'multi\\nline value');"
+                "print('STORED', mod.kc_get('from-a-tty') == 'multi\\nline value')")
+        r = subprocess.run(["script", "-q", "/dev/null", sys.executable, "-c", code],
+                           env=self.m.env, stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=30)
+        self.addCleanup(lambda: subprocess.run(
+            ["security", "delete-generic-password", "-s", self.service, "-a", "from-a-tty"],
+            capture_output=True))
+        self.assertIn("STORED True", r.stdout)
+        self.assertNotIn("password data", r.stdout)
+
     def test_a_stale_cache_is_not_trusted(self):
         self.m.set("app/KEY", "old")
         self.m.ok("config", "cache", "keychain")
