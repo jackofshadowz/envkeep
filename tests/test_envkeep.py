@@ -53,14 +53,14 @@ class Machine:
         )
         self.servers = []
 
-    def run(self, *args, stdin=None):
+    def run(self, *args, stdin=None, cwd=None):
         return subprocess.run(
-            [sys.executable, ENVKEEP, *args], env=self.env, text=True,
+            [sys.executable, ENVKEEP, *args], env=self.env, text=True, cwd=cwd,
             input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL,
             capture_output=True, timeout=120)
 
-    def ok(self, *args, stdin=None) -> str:
-        r = self.run(*args, stdin=stdin)
+    def ok(self, *args, stdin=None, cwd=None) -> str:
+        r = self.run(*args, stdin=stdin, cwd=cwd)
         if r.returncode != 0:
             raise AssertionError(f"envkeep {' '.join(args)} failed:\n{r.stdout}{r.stderr}")
         return r.stdout
@@ -1161,6 +1161,192 @@ class SyncState(TeamSync):
         g = self.a.gui()
         self.assertFalse(g.ok("/api/list")["sync"]["ok"])
         self.assertEqual(self.a.get("app/THIRD"), "3")
+
+
+class WhoAsked(Case):
+    def setUp(self):
+        super().setUp()
+        self.m = self.machine().init()
+        self.m.set("app/KEY", "s3cret-value")
+
+    def log(self):
+        return [ln.split("\t") for ln in
+                (self.m.cfg_dir / "access.log").read_text().splitlines()]
+
+    def test_a_read_records_the_caller_and_the_folder(self):
+        self.m.env["ENVKEEP_AGENT"] = "test-agent"
+        work = self.tmp / "work"
+        work.mkdir()
+        self.m.ok("get", "app/KEY", cwd=work)
+        last = self.log()[-1]
+        self.assertEqual(last[2:4], ["get", "app/KEY"])
+        self.assertTrue(last[4].startswith("test-agent in "))
+        self.assertTrue(last[4].endswith("work"))
+        self.assertNotIn("s3cret-value", (self.m.cfg_dir / "access.log").read_text())
+
+    def test_without_a_label_the_calling_program_is_named(self):
+        self.m.ok("get", "app/KEY")
+        who = self.log()[-1][4]
+        self.assertIn(" in ", who)
+        self.assertFalse(who.startswith(" in"))
+
+    def test_the_app_and_the_log_filter(self):
+        self.m.env["ENVKEEP_AGENT"] = "agent-one"
+        self.m.ok("get", "app/KEY")
+        self.m.env["ENVKEEP_AGENT"] = "agent-two"
+        self.m.ok("get", "app/KEY")
+        only = self.m.ok("log", "--by", "agent-one")
+        self.assertIn("agent-one", only)
+        self.assertNotIn("agent-two", only)
+        g = self.m.gui()
+        g.ok("/api/reveal?name=app%2FKEY")
+        entries = g.ok("/api/log")["entries"]
+        self.assertEqual(entries[-1]["who"], "the app")
+        self.assertTrue(any(e["who"].startswith("agent-two in ") for e in entries))
+
+
+class RepoProject(Case):
+    def setUp(self):
+        super().setUp()
+        self.m = self.machine().init()
+        self.m.set("app/API_KEY", "s3cret-value")
+        self.m.set("shared/REGION", "eu-west-1")
+        self.repo = self.tmp / "repo"
+        (self.repo / "src" / "deep").mkdir(parents=True)
+
+    def py(self, code):
+        return [sys.executable, "-c", code]
+
+    def test_run_and_env_take_the_project_from_the_file(self):
+        r = self.m.run("run", "--", *self.py("pass"), cwd=self.repo)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("envkeep use", r.stderr)
+        self.m.ok("use", "app,shared", cwd=self.repo)
+        text = (self.repo / ".envkeep").read_text()
+        self.assertIn("project = app,shared", text)
+        self.assertNotIn("s3cret-value", text)
+        deep = self.repo / "src" / "deep"
+        out = self.m.ok("run", "--", *self.py(
+            "import os;print(os.environ['API_KEY'], os.environ['REGION'])"), cwd=deep)
+        self.assertEqual(out.split(), ["s3cret-value", "eu-west-1"])
+        env = self.m.ok("env", "--dotenv", cwd=deep)
+        self.assertIn("API_KEY=", env)
+        self.assertIn("REGION=", env)
+        self.assertEqual(self.m.ok("use", cwd=deep).split("\t")[0], "app,shared")
+        # naming a project still wins
+        out = self.m.ok("run", "shared", "--", *self.py(
+            "import os;print('API_KEY' in os.environ)"), cwd=deep)
+        self.assertEqual(out.strip(), "False")
+
+    def test_a_bare_name_in_the_file_works_too(self):
+        (self.repo / ".envkeep").write_text("# our project\napp\n")
+        out = self.m.ok("run", "--", *self.py("import os;print(os.environ['API_KEY'])"),
+                        cwd=self.repo)
+        self.assertEqual(out.strip(), "s3cret-value")
+
+    def test_list_as_json_has_everything_but_values(self):
+        self.m.ok("field", "app/API_KEY", "USER=me")
+        self.m.ok("tag", "app/API_KEY", "prod")
+        raw = self.m.ok("list", "--json")
+        self.assertNotIn("s3cret-value", raw)
+        rows = {r["name"]: r for r in json.loads(raw)}
+        self.assertEqual(sorted(rows), ["app/API_KEY", "shared/REGION"])
+        row = rows["app/API_KEY"]
+        self.assertEqual((row["project"], row["key"], row["fields"], row["tags"],
+                          row["has_value"]), ("app", "API_KEY", ["USER"], ["prod"], True))
+        self.assertEqual(json.loads(self.m.ok("list", "nope", "--json")), [])
+
+
+class LeakScan(Case):
+    VALUE = "sk_live_9f8e7d6c5b4a3210"
+
+    def setUp(self):
+        super().setUp()
+        self.m = self.machine().init()
+        self.m.set("app/API_KEY", self.VALUE)
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+
+    def git(self, *args, ok=True):
+        r = subprocess.run(["git", "-C", str(self.repo), *args], env=self.m.env,
+                           capture_output=True, text=True)
+        if ok:
+            self.assertEqual(r.returncode, 0, r.stderr)
+        return r
+
+    def test_a_value_in_a_file_is_found_and_never_printed(self):
+        (self.repo / "clean.txt").write_text("nothing here\n")
+        r = self.m.run("scan", str(self.repo))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        (self.repo / "notes.md").write_text(f"line one\nline two\nkey: {self.VALUE}\n")
+        r = self.m.run("scan", str(self.repo))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("notes.md:3", r.stdout)
+        self.assertIn("the value of app/API_KEY", r.stdout)
+        self.assertNotIn(self.VALUE, r.stdout + r.stderr)
+        self.assertNotIn(self.VALUE, (self.m.cfg_dir / "access.log").read_text())
+
+    def test_stdin_fields_and_earlier_values(self):
+        self.m.ok("field", "app/LOGIN", "--create", "--set", "PASSWORD", stdin="hunter2-long-pw")
+        self.m.ok("field", "app/LOGIN", "URL=https://dashboard.example.com/login")
+        self.m.set("app/API_KEY", "sk_live_replacement_0001")
+        r = self.m.run("scan", "-", stdin=f"old {self.VALUE}\npw hunter2-long-pw\n"
+                                            "see https://dashboard.example.com/login\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("(stdin):1", r.stdout)
+        self.assertIn("an earlier value of app/API_KEY", r.stdout)
+        self.assertIn("the PASSWORD field of app/LOGIN", r.stdout)
+        self.assertNotIn("URL field", r.stdout)            # an address is not a secret
+        self.assertEqual(self.m.run("scan", "-", stdin="all clear\n").returncode, 0)
+
+    def test_a_pem_pasted_in_part_is_found(self):
+        pem = "-----BEGIN KEY-----\n" + "\n".join(
+            f"MIIEvQIBADANBgkqhkiG9w0BAQEFAASC{i:04d}line" for i in range(4)) + "\n-----END KEY-----"
+        self.m.set("app/TLS_KEY", pem)
+        r = self.m.run("scan", "-", stdin="x MIIEvQIBADANBgkqhkiG9w0BAQEFAASC0002line y\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("app/TLS_KEY", r.stdout)
+
+    def test_ignored_files_are_left_alone_unless_asked(self):
+        self.git("init", "-q", "-b", "main")
+        (self.repo / ".gitignore").write_text(".env\n")
+        (self.repo / ".env").write_text(f"API_KEY={self.VALUE}\n")
+        self.assertEqual(self.m.run("scan", cwd=self.repo).returncode, 0)
+        r = self.m.run("scan", "--all", cwd=self.repo)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(".env:1", r.stdout)
+
+    def test_the_commit_hook_stops_a_leak(self):
+        shim = self.tmp / "bin"
+        shim.mkdir()
+        (shim / "envkeep").write_text(f"#!/bin/sh\nexec {sys.executable} {ENVKEEP} \"$@\"\n")
+        (shim / "envkeep").chmod(0o755)
+        self.m.env["PATH"] = f"{shim}{os.pathsep}{self.m.env['PATH']}"
+        self.git("init", "-q", "-b", "main")
+        self.m.ok("scan", "--install-hook", cwd=self.repo)
+        self.m.ok("scan", "--install-hook", cwd=self.repo)          # safe to repeat
+        (self.repo / "ok.txt").write_text("fine\n")
+        self.git("add", "ok.txt")
+        self.git("commit", "-qm", "clean")
+        (self.repo / "config.js").write_text(f"const k = '{self.VALUE}'\n")
+        self.git("add", "config.js")
+        r = self.git("commit", "-qm", "leak", ok=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("config.js:1", r.stdout + r.stderr)
+        self.assertNotIn(self.VALUE, r.stdout + r.stderr)
+        # only what is staged counts: fix the staged copy and the commit goes through
+        (self.repo / "config.js").write_text("const k = process.env.API_KEY\n")
+        self.git("add", "config.js")
+        self.git("commit", "-qm", "fixed")
+
+    def test_someone_elses_hook_is_not_overwritten(self):
+        self.git("init", "-q", "-b", "main")
+        hook = self.repo / ".git" / "hooks" / "pre-commit"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\necho mine\n")
+        r = self.m.run("scan", "--install-hook", cwd=self.repo)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(hook.read_text(), "#!/bin/sh\necho mine\n")
 
 
 if __name__ == "__main__":

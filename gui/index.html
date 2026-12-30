@@ -209,7 +209,8 @@
   .log .day td{padding-top:20px;font-weight:600;color:var(--ink);border-bottom-color:var(--line-2)}
   .log .t{width:70px;color:var(--muted);font-variant-numeric:tabular-nums}
   .log .a{width:130px}
-  .log .src{width:60px;color:var(--muted);text-align:right}
+  .log .src{color:var(--muted);text-align:right;overflow-wrap:anywhere;max-width:280px}
+  .pane-head .field.filter{max-width:240px}
   .log .n{font-family:var(--mono);overflow-wrap:anywhere}
   .log button.n{border:0;background:none;padding:0;text-align:left;color:var(--accent)}
   .log button.n:hover{text-decoration:underline}
@@ -924,13 +925,16 @@ const ACT={get:'Read',reveal:'Revealed',add:'Added',update:'Changed',remove:'Del
   autolock:'Auto-locked',sync:'Synced','add-member':'Member added','remove-member':'Member removed',
   'rotate-identity':'Key rotated','protect-key':'Passphrase set','unprotect-key':'Passphrase removed',
   '2fa-enable':'2FA turned on','2fa-disable':'2FA turned off',env:'Project loaded',show:'Inspected',backup:'Backed up',
-  restore:'Restored',purge:'Deleted forever',run:'Command run',remind:'Reminder changed','auto-unlock':'Automatic unlock'};
+  restore:'Restored',purge:'Deleted forever',run:'Command run',scan:'Scanned for leaks',remind:'Reminder changed','auto-unlock':'Automatic unlock'};
 const ACT_W=new Set(['add','update','field','note','tag','rename','import','add-member','rotate-identity','protect-key','2fa-enable','restore','remind']);
 const ACT_D=new Set(['remove','remove-member','unprotect-key','2fa-disable','purge']);
 function renderActivity(){
   const head=h('div',{class:'pane-head'},h('h1',null,'Activity'),
     h('span',{class:'sub'},'Names and actions only. Values are never written to the log.'),h('span',{class:'grow'}),
+    h('input',{class:'field filter',type:'search',placeholder:'Filter by agent, folder or secret',value:S.logQ||'',
+      'aria-label':'Filter activity',autocomplete:'off',spellcheck:false,oninput:e=>{S.logQ=e.target.value;paint();}}),
     h('button',{class:'btn sm',onclick:()=>{S.log=null;render();}},'Refresh'));
+  let paint=()=>{};
   const body=h('div',{class:'pane-body'});
   const pane=h('section',{class:'pane page'},head,body);
   if(!S.log){body.append(h('div',{class:'blank'},'Loading…'));
@@ -939,10 +943,15 @@ function renderActivity(){
     'Turn it on to see who read and changed what.',h('div',null,h('button',{class:'btn',onclick:()=>go('settings')},'Open settings'))));return pane;}
   if(!S.log.entries.length){body.append(h('div',{class:'blank'},h('strong',null,'Nothing logged yet'),
     'Reads and changes from the app and the CLI appear here.'));return pane;}
-  const tbl=h('table',{class:'log'}),known=new Set(names());let day='';
+  const tbl=h('table',{class:'log'}),known=new Set(names());
   const fmtDay=new Intl.DateTimeFormat(undefined,{weekday:'long',month:'long',day:'numeric',year:'numeric'});
   const fmtTime=new Intl.DateTimeFormat(undefined,{hour:'2-digit',minute:'2-digit'});
-  for(const e of S.log.entries.slice().reverse()){
+  const whoOf=e=>e.who||(e.source==='gui'?'the app':e.source==='cli'?'command line':e.source);
+  paint=()=>{
+  const q=(S.logQ||'').trim().toLowerCase();let day='';tbl.replaceChildren();
+  const rows=S.log.entries.slice().reverse().filter(e=>!q||(e.name+' '+whoOf(e)+' '+(ACT[e.action]||e.action)).toLowerCase().includes(q));
+  if(!rows.length)tbl.append(h('tr',null,h('td',{colSpan:4,class:'t'},'Nothing in the log matches that.')));
+  for(const e of rows){
     const d=new Date(e.ts),dk=isNaN(d)?e.ts.slice(0,10):fmtDay.format(d);
     if(dk!==day){day=dk;tbl.append(h('tr',{class:'day'},h('td',{colSpan:4},dk)));}
     const cls='act'+(ACT_W.has(e.action)?' w':ACT_D.has(e.action)?' d':'');
@@ -951,8 +960,9 @@ function renderActivity(){
       h('td',null,known.has(e.name)
         ?h('button',{class:'n',onclick:()=>go('secrets',{project:null,tags:new Set(),sel:e.name})},e.name)
         :h('span',{class:'n'},e.name)),
-      h('td',{class:'src'},e.source==='gui'?'App':e.source==='cli'?'CLI':e.source)));
-  }
+      h('td',{class:'src',title:whoOf(e)},whoOf(e))));
+  }};
+  paint();
   body.append(tbl);return pane;
 }
 

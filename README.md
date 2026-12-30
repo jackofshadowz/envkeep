@@ -47,7 +47,8 @@ So you can just tell your coding agent:
 | 🧭 **Keyboard first** | ⌘K to jump to any project, secret, or action. Arrow keys move through the list, Space reveals, ⌘C copies. |
 | ⛔ **Decrypt-on-demand** | No plaintext cache by default; optional Keychain cache + one-click **Lock**. |
 | 📥 **Import** | `envkeep import ./my-app` scans `.env` files and pulls them in (dry-run first). |
-| 📜 **Audit log** | Every read/write is logged — names only, never values. Browse it in the app under Activity. |
+| 📜 **Audit log** | Every read/write is logged with the agent and folder it came from — names only, never values. Browse and filter it in the app under Activity. |
+| 🕵️ **Leak check** | `envkeep scan` finds vault values left in files, logs or a commit, and names the secret without printing it. |
 | ☁️ **Offsite backup** | Copies the encrypted vault to a Cloudflare R2 bucket you own after every change. Only ciphertext is uploaded. |
 | ↩️ **Undo** | A deleted secret can be restored for 30 days, and the last five values of each secret are kept. |
 | 🔁 **Rotation reminders** | `envkeep remind NAME 90` marks a secret as due every 90 days; `envkeep due` and the app list what is due. |
@@ -153,6 +154,16 @@ envkeep undelete my-app/STRIPE_KEY
 # nothing is printed, written to disk, or left in the calling shell
 envkeep run  my-app -- npm start
 envkeep run  my-app,shared -- ./deploy.sh
+envkeep use  my-app                      # once per repo: writes .envkeep (a name, safe to commit)
+envkeep run  -- npm test                 # …after which no project name is needed there
+envkeep env                              # same for env
+envkeep list --json                      # names, fields, tags, dates for programs; never values
+
+# leak check: is a vault value sitting in plain text somewhere?
+envkeep scan                             # this folder (what git would track)
+envkeep scan --staged                    # what is about to be committed
+some-command | envkeep scan -            # a log or transcript
+envkeep scan --install-hook              # check every commit in this repo
 
 # history and rotation
 envkeep history my-app/STRIPE_KEY        # when it changed (shapes only, never values)
@@ -189,7 +200,7 @@ envkeep config cache keychain|none       # plaintext cache vs decrypt-on-demand
 envkeep config autolock <minutes>        # auto-relock window (cache mode)
 envkeep config touchid on|off            # Touch ID gate (app)
 envkeep config log on|off                # access log
-envkeep log [--tail N]                   # show the access log
+envkeep log [--tail N] [--by claude]     # the access log, optionally for one agent/folder/secret
 ```
 
 App shortcuts: **⌘K** palette, **/** search, **↑ ↓** move through the list, **Space** reveal or hide, **⌘C** copy the value, **e** edit, **n** new, **⌘↵** save, **Esc** close.
@@ -271,7 +282,8 @@ One-click presets in Settings:
 
 ### Other
 - **Clipboard auto-clear** — copied secret *values* are wiped from the pasteboard ~45s later (native app).
-- **Audit log** — every read/write is appended to `~/.config/envkeep/access.log` (names + actions, **never values**). Browse it in the app under **Activity**.
+- **Audit log** — every read/write is appended to `~/.config/envkeep/access.log` (names + actions, **never values**), with who asked: the program that ran envkeep and the folder it ran in, e.g. `claude in ~/code/storefront`. Browse and filter it in the app under **Activity**. The label is for reading the log, not a security boundary; a caller can name itself with `ENVKEEP_AGENT`.
+- **Leak check** — `envkeep scan` looks for vault values (current, earlier, and secret-looking fields) in files and reports the file, line and secret name. It exits 1 when it finds something, so it works as a pre-commit hook (`envkeep scan --install-hook`). If the vault is locked the hook lets the commit through with a warning rather than blocking work.
 - **Revealed values hide themselves** — a value shown in the app is masked again after a minute.
 - **The app's page is locked down** — a Content-Security-Policy allows only the page's own script and only requests back to the local server, and the session token is removed from the address bar once the page has loaded.
 - **Key rotation cannot lock you out** — `rotate-identity` asks its questions and re-encrypts first; if anything fails, the old key and recipients are put back untouched.

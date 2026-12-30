@@ -10,6 +10,12 @@ Agents first: nothing in the read path waits for a person.
   login Keychain, so a passphrase-protected key no longer stops non-interactive callers.
   Lock from the app or a terminal pauses it until someone unlocks with the passphrase;
   a lock from a non-interactive shell cannot hold the vault shut.
+- The access log records who asked: the calling program and its folder
+  (`claude in ~/code/storefront`). `envkeep log --by TEXT` and the Activity view filter on it.
+- `envkeep scan` finds vault values left in files, logs or staged changes, and
+  `scan --install-hook` checks every commit.
+- `envkeep use PROJECT` writes a `.envkeep` file so `envkeep run -- COMMAND` and
+  `envkeep env` need no project name in that repo. `envkeep list --json` for programs.
 - Deleted secrets can be restored for 30 days (`envkeep undelete`, Recently deleted in
   the app). `rm --purge` skips that.
 - The last five values of each secret are kept (`envkeep history`, `get --previous N`).

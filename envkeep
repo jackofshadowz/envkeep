@@ -154,6 +154,67 @@ def maybe_autolock(cfg: dict):
         pass
 
 
+AGENT_NAMES = ("claude", "codex", "cursor", "gemini", "aider", "opencode", "grok",
+               "antigravity", "goose", "amp", "cline", "windsurf", "copilot")
+AGENT_ENV = (("CLAUDECODE", "claude"), ("CLAUDE_CODE_ENTRYPOINT", "claude"),
+             ("CURSOR_AGENT", "cursor"), ("CODEX_SANDBOX", "codex"),
+             ("GEMINI_CLI", "gemini"), ("OPENCODE", "opencode"))
+# programs that only carry a command along; the caller is whoever started them
+PASS_THROUGH = {"sh", "bash", "zsh", "fish", "dash", "ksh", "env", "sudo", "login",
+                "timeout", "nohup", "xargs", "make", "python", "python3", "node",
+                "npm", "npx", "pnpm", "yarn", "bun", "envkeep", "tmux", "screen"}
+
+
+def _ancestors() -> list:
+    """Names of the processes above this one, nearest first."""
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,ppid=,comm="], capture_output=True,
+                             text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    table = {}
+    for line in out.splitlines():
+        bits = line.split(None, 2)
+        if len(bits) == 3 and bits[0].isdigit() and bits[1].isdigit():
+            table[int(bits[0])] = (int(bits[1]), os.path.basename(bits[2].strip()))
+    names, pid = [], os.getppid()
+    for _ in range(25):
+        if pid not in table or pid <= 1:
+            break
+        pid, name = table[pid][0], table[pid][1]
+        names.append(name.lstrip("-"))
+    return names
+
+
+@functools.lru_cache(maxsize=1)
+def caller() -> str:
+    """Who is asking, for the access log: "claude in ~/code/storefront".
+
+    With agents reading freely, "the CLI read X" says very little. This names
+    the program that ran envkeep and the folder it ran in. It is a label for
+    the person reading the log, not a security boundary: set ENVKEEP_AGENT to
+    name a caller explicitly.
+    """
+    who = os.environ.get("ENVKEEP_AGENT", "").strip()
+    if not who:
+        chain = _ancestors()
+        low = [n.lower() for n in chain]
+        who = next((a for n in low for a in AGENT_NAMES if a in n), "")
+        if not who:
+            who = next((label for var, label in AGENT_ENV if os.environ.get(var)), "")
+        if not who:
+            who = next((n for n in chain if n.lower().split(".")[0] not in PASS_THROUGH
+                        and not n.lower().startswith("python")), "") or "shell"
+    try:
+        cwd = os.getcwd()
+    except OSError:
+        cwd = "?"
+    home = str(Path.home())
+    if cwd == home or cwd.startswith(home + os.sep):
+        cwd = "~" + cwd[len(home):]
+    return re.sub(r"[\t\r\n]+", " ", f"{who} in {cwd}")[:160]
+
+
 def log_access(cfg: dict, action: str, name: str = "", source: str = "cli"):
     """Append one audit line. Records the secret NAME and action — never the value."""
     if not cfg.get("log", True):
@@ -165,7 +226,8 @@ def log_access(cfg: dict, action: str, name: str = "", source: str = "cli"):
         if ACCESS_LOG.exists() and ACCESS_LOG.stat().st_size > LOG_MAX_BYTES:
             ACCESS_LOG.replace(ACCESS_LOG.with_name(ACCESS_LOG.name + ".1"))
         with ACCESS_LOG.open("a") as f:
-            f.write(f"{ts}\t{source}\t{action}\t{name}\n")
+            who = "the app" if source == "gui" else caller()
+            f.write(f"{ts}\t{source}\t{action}\t{name}\t{who}\n")
         ACCESS_LOG.chmod(0o600)
     except Exception:
         pass
@@ -2383,9 +2445,82 @@ def cmd_log(args):
         info("(no access log yet)")
         return
     lines = ACCESS_LOG.read_text().splitlines()
+    if args.by:                               # who, folder, secret or action
+        want = args.by.lower()
+        lines = [ln for ln in lines if want in ln.lower()]
     if args.tail:
         lines = lines[-args.tail:]
     print("\n".join(lines))
+
+
+PROJECT_FILE = ".envkeep"
+
+
+def repo_project() -> tuple:
+    """(project, file) from the nearest .envkeep at or above the current folder.
+
+    The file names the vault project a repo uses — `project = storefront` — so
+    an agent working there can say `envkeep run -- npm test` with nothing to
+    guess. It holds a name, never a value, and is meant to be committed.
+    """
+    try:
+        here = Path.cwd()
+    except OSError:
+        return "", None
+    for folder in (here, *here.parents):
+        f = folder / PROJECT_FILE
+        if not f.is_file():
+            continue
+        try:
+            text = f.read_text()
+        except OSError:
+            continue
+        for line in text.splitlines():
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            m = re.match(r"projects?\s*[=:]\s*(.+)$", line, re.I)
+            value = (m.group(1) if m else line).strip().strip("\"'")
+            names = ",".join(x.strip() for x in value.split(",") if x.strip())
+            if names:
+                return names, f
+    return "", None
+
+
+def need_project(given, what: str) -> str:
+    if given:
+        return given
+    project, _ = repo_project()
+    if not project:
+        die(f"no project named, and no {PROJECT_FILE} file in this folder or above it. "
+            f"Say which one — `envkeep {what}` — or run `envkeep use PROJECT` "
+            f"once in this repo.")
+    return project
+
+
+def cmd_use(args):
+    """Record which project this repo uses, in a .envkeep file here."""
+    cfg = require_config()
+    if not args.project:
+        project, f = repo_project()
+        if not project:
+            info(f"(no {PROJECT_FILE} file here or above — `envkeep use PROJECT` writes one)")
+            return
+        print(f"{project}\t{f}")
+        return
+    project = ",".join(x.strip().strip("/") for x in args.project.split(",") if x.strip())
+    try:
+        names = decrypt_vault(cfg)["secrets"]
+        for one in project.split(","):
+            if not any(under_prefix(n, one) for n in names):
+                info(f"warning: nothing is stored under '{one}' yet.")
+    except Locked:
+        pass                                  # writing a name needs no key
+    Path(PROJECT_FILE).write_text(
+        "# The Envkeep project this repo uses. A name, not a secret: safe to commit.\n"
+        f"project = {project}\n")
+    print(f"✓ This folder uses {project}. `envkeep run -- COMMAND` and `envkeep env` "
+          f"now need no project name here.")
 
 
 def cmd_list(args):
@@ -2402,6 +2537,19 @@ def cmd_list(args):
     if want:
         names = [n for n in names if want <= set(secret_tags(data["secrets"][n]))]
     filtered = prefix or want
+    if getattr(args, "json", False):          # for programs: everything but values
+        rows = []
+        for n in names:
+            e = data["secrets"][n]
+            parts = path_parts(n)
+            rows.append({"name": n, "project": "/".join(parts[:-1]), "key": parts[-1],
+                         "has_value": bool(secret_value(e)),
+                         "fields": sorted(secret_fields(e)),
+                         "has_notes": bool(secret_notes(e)),
+                         "tags": secret_tags(e), "changed": secret_changed(e),
+                         "rotate_days": secret_rotate_days(e), "due": rotation_due(e)})
+        print(json.dumps(rows, indent=2))
+        return
     if not names:
         info("(no matching secrets)" if filtered else "(vault is empty)")
         return
@@ -2436,10 +2584,13 @@ def cmd_env(args):
         envkeep env my-app --dotenv > .env
     """
     cfg = require_config()
+    args.prefix = need_project(args.prefix, "env PROJECT")
     data = decrypt_vault(cfg)
-    pfx = path_parts(args.prefix)
-    items = [("_".join(path_parts(n)[len(pfx):]), secret_value(v))
-             for n, v in sorted(data["secrets"].items()) if under_prefix(n, args.prefix)]
+    items = []
+    for prefix in args.prefix.split(","):
+        pfx = path_parts(prefix)
+        items += [("_".join(path_parts(n)[len(pfx):]), secret_value(v))
+                  for n, v in sorted(data["secrets"].items()) if under_prefix(n, prefix)]
     if not items:
         die(f"no secrets under '{args.prefix}'. Try `envkeep folders`.")
     # entries that are only fields and notes have nothing to export
@@ -2650,7 +2801,7 @@ def rename_secret(cfg: dict, data: dict, old: str, new: str, source: str = "cli"
 
 
 def read_log(tail: int = 0) -> list:
-    """The access log as [{ts, source, action, name}], oldest first."""
+    """The access log as [{ts, source, action, name, who}], oldest first."""
     if not ACCESS_LOG.exists():
         return []
     lines = ACCESS_LOG.read_text().splitlines()
@@ -2661,7 +2812,8 @@ def read_log(tail: int = 0) -> list:
         parts = line.split("\t")
         if len(parts) >= 3:
             out.append({"ts": parts[0], "source": parts[1], "action": parts[2],
-                        "name": parts[3] if len(parts) > 3 else ""})
+                        "name": parts[3] if len(parts) > 3 else "",
+                        "who": parts[4] if len(parts) > 4 else ""})
     return out
 
 
@@ -2804,6 +2956,170 @@ def cmd_due(args):
         when = "overdue by %d days" % -left if left < 0 else \
             ("due today" if left == 0 else f"due in {left} days")
         print(f"{name}\t {due}  {when}")
+
+
+SCAN_MAX_BYTES = 5_000_000
+SCAN_SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__"}
+SECRET_FIELD = re.compile(r"pass|secret|token|key|pwd|credential|private|auth", re.I)
+
+
+def _plain_url(v: str) -> bool:
+    """A URL with no credentials in it — an address, not a secret."""
+    m = re.match(r"[a-z][a-z0-9+.-]*://([^/?#]*)([^?#]*)(\?[^#]*)?", v, re.I)
+    return bool(m) and "@" not in m.group(1) and not m.group(3)
+
+
+def scan_needles(data: dict) -> list:
+    """[(bytes, description)] for everything in the vault worth looking for,
+    longest first. Descriptions name the secret; they never contain a value."""
+    found = {}
+
+    def add(value: str, what: str):
+        value = value.strip()
+        if len(value) < 8 or _plain_url(value):
+            return
+        found.setdefault(value.encode(), what)
+        if "\n" in value:                    # a PEM pasted line by line
+            for line in value.splitlines():
+                line = line.strip()
+                if len(line) >= 24 and not line.startswith("-----"):
+                    found.setdefault(line.encode(), f"part of {what}")
+
+    for name, entry in sorted(data["secrets"].items()):
+        add(secret_value(entry), f"the value of {name}")
+        for k, v in secret_fields(entry).items():
+            # fields are often not secret at all (a username, a dashboard URL)
+            if SECRET_FIELD.search(k) or (len(v) >= 20 and not re.search(r"\s", v)
+                                         and re.search(r"\d", v) and re.search(r"[A-Za-z]", v)):
+                add(v, f"the {k} field of {name}")
+        for h in secret_history(entry):
+            add(h["value"], f"an earlier value of {name}")
+    return sorted(found.items(), key=lambda kv: -len(kv[0]))
+
+
+def scan_blob(blob: bytes, needles: list) -> list:
+    """[(line number, description)] — one per secret found in `blob`."""
+    hits = []
+    for needle, what in needles:
+        at = blob.find(needle)
+        if at >= 0 and not any(w == what or w == what.replace("part of ", "") for _, w in hits):
+            hits.append((blob.count(b"\n", 0, at) + 1, what))
+    return sorted(hits)
+
+
+def _git_out(folder: Path, *args) -> bytes | None:
+    r = subprocess.run(["git", "-C", str(folder), *args], capture_output=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def scan_targets(paths: list, everything: bool):
+    """Yield (label, loader) for each file to scan under `paths`."""
+    for raw in paths:
+        path = Path(raw)
+        if path.is_file():
+            yield raw, path.read_bytes
+            continue
+        if not path.is_dir():
+            die(f"no such file or folder: {raw}")
+        listed = None if everything else _git_out(
+            path, "ls-files", "-co", "--exclude-standard", "-z")
+        if listed is not None:                # a git repo: what git would track
+            files = [path / f.decode(errors="surrogateescape")
+                     for f in listed.split(b"\0") if f]
+        else:
+            files = []
+            for root, dirs, names in os.walk(path):
+                dirs[:] = [d for d in dirs if d not in SCAN_SKIP_DIRS]
+                files += [Path(root) / n for n in names]
+        for f in files:
+            if f.is_file() and not f.is_symlink():
+                yield str(f), f.read_bytes
+
+
+HOOK_MARK = "# envkeep: stop a commit that contains a value from the vault"
+HOOK_BODY = f"""#!/bin/sh
+{HOOK_MARK}
+command -v envkeep >/dev/null 2>&1 || exit 0
+exec envkeep scan --staged --hook
+"""
+
+
+def install_hook():
+    top = _git_out(Path.cwd(), "rev-parse", "--git-path", "hooks")
+    if top is None:
+        die("this folder is not in a git repository.")
+    hooks = Path(top.decode().strip())
+    hook = hooks / "pre-commit"
+    if hook.exists() and HOOK_MARK not in hook.read_text(errors="replace"):
+        die(f"{hook} already exists and is not envkeep's. Add this line to it "
+            f"yourself:\n    envkeep scan --staged --hook || exit 1")
+    hooks.mkdir(parents=True, exist_ok=True)
+    hook.write_text(HOOK_BODY)
+    hook.chmod(0o755)
+    print(f"✓ Commits in this repo are now checked for vault values ({hook}).")
+
+
+def cmd_scan(args):
+    """Look for values from the vault in files, without ever printing one.
+
+        envkeep scan                 this folder (what git would track)
+        envkeep scan --staged        what is about to be committed
+        some-command | envkeep scan -
+
+    The usual way a secret escapes is an agent pasting it into a file, a log
+    or a commit. This finds that, and says which secret it was and where.
+    """
+    if args.install_hook:
+        install_hook()
+        return
+    cfg = require_config()
+    try:
+        needles = scan_needles(decrypt_vault(cfg))
+    except Locked:
+        if args.hook:                         # never block a commit on a locked key
+            info("envkeep: the vault is locked, so this commit was not checked for secrets.")
+            return
+        raise
+    vault = Path(cfg.get("vault_dir", "")).resolve() if cfg.get("vault_dir") else None
+    if args.staged:
+        listed = _git_out(Path.cwd(), "diff", "--cached", "--name-only", "-z",
+                          "--diff-filter=ACMR")
+        if listed is None:
+            die("this folder is not in a git repository.")
+        targets = [(f.decode(errors="surrogateescape"),
+                    (lambda f=f: _git_out(Path.cwd(), "show", b":" + f) or b""))
+                   for f in listed.split(b"\0") if f]
+    elif args.paths == ["-"]:
+        piped = sys.stdin.buffer.read()
+        targets = [("(stdin)", lambda: piped)]
+    else:
+        targets = scan_targets(args.paths or ["."], args.all)
+    files = found = skipped = 0
+    for label, load in targets:
+        try:
+            if vault and label != "(stdin)" and not args.staged \
+                    and vault in Path(label).resolve().parents:
+                continue                      # the vault itself is ciphertext
+            if label != "(stdin)" and not args.staged \
+                    and Path(label).stat().st_size > SCAN_MAX_BYTES:
+                skipped += 1
+                continue
+            blob = load()
+        except OSError:
+            continue
+        files += 1
+        for line, what in scan_blob(blob, needles):
+            found += 1
+            print(f"{label}:{line}\t holds {what}")
+    log_access(cfg, "scan", f"{found} found in {files} file(s)")
+    sys.stdout.flush()
+    if skipped:
+        info(f"({skipped} file(s) over {SCAN_MAX_BYTES // 1_000_000} MB were not read)")
+    if found:
+        info(f"\n✗ {found} secret(s) from the vault are in plain text above. Remove them, "
+             f"and rotate any that were committed, pushed or shared.")
+        sys.exit(1)
+    info(f"✓ No vault values in {files} file(s).")
 
 
 def cmd_run(args):
@@ -3947,7 +4263,8 @@ INDEX_HTML = r"""<!doctype html>
   .log .day td{padding-top:20px;font-weight:600;color:var(--ink);border-bottom-color:var(--line-2)}
   .log .t{width:70px;color:var(--muted);font-variant-numeric:tabular-nums}
   .log .a{width:130px}
-  .log .src{width:60px;color:var(--muted);text-align:right}
+  .log .src{color:var(--muted);text-align:right;overflow-wrap:anywhere;max-width:280px}
+  .pane-head .field.filter{max-width:240px}
   .log .n{font-family:var(--mono);overflow-wrap:anywhere}
   .log button.n{border:0;background:none;padding:0;text-align:left;color:var(--accent)}
   .log button.n:hover{text-decoration:underline}
@@ -4662,13 +4979,16 @@ const ACT={get:'Read',reveal:'Revealed',add:'Added',update:'Changed',remove:'Del
   autolock:'Auto-locked',sync:'Synced','add-member':'Member added','remove-member':'Member removed',
   'rotate-identity':'Key rotated','protect-key':'Passphrase set','unprotect-key':'Passphrase removed',
   '2fa-enable':'2FA turned on','2fa-disable':'2FA turned off',env:'Project loaded',show:'Inspected',backup:'Backed up',
-  restore:'Restored',purge:'Deleted forever',run:'Command run',remind:'Reminder changed','auto-unlock':'Automatic unlock'};
+  restore:'Restored',purge:'Deleted forever',run:'Command run',scan:'Scanned for leaks',remind:'Reminder changed','auto-unlock':'Automatic unlock'};
 const ACT_W=new Set(['add','update','field','note','tag','rename','import','add-member','rotate-identity','protect-key','2fa-enable','restore','remind']);
 const ACT_D=new Set(['remove','remove-member','unprotect-key','2fa-disable','purge']);
 function renderActivity(){
   const head=h('div',{class:'pane-head'},h('h1',null,'Activity'),
     h('span',{class:'sub'},'Names and actions only. Values are never written to the log.'),h('span',{class:'grow'}),
+    h('input',{class:'field filter',type:'search',placeholder:'Filter by agent, folder or secret',value:S.logQ||'',
+      'aria-label':'Filter activity',autocomplete:'off',spellcheck:false,oninput:e=>{S.logQ=e.target.value;paint();}}),
     h('button',{class:'btn sm',onclick:()=>{S.log=null;render();}},'Refresh'));
+  let paint=()=>{};
   const body=h('div',{class:'pane-body'});
   const pane=h('section',{class:'pane page'},head,body);
   if(!S.log){body.append(h('div',{class:'blank'},'Loading…'));
@@ -4677,10 +4997,15 @@ function renderActivity(){
     'Turn it on to see who read and changed what.',h('div',null,h('button',{class:'btn',onclick:()=>go('settings')},'Open settings'))));return pane;}
   if(!S.log.entries.length){body.append(h('div',{class:'blank'},h('strong',null,'Nothing logged yet'),
     'Reads and changes from the app and the CLI appear here.'));return pane;}
-  const tbl=h('table',{class:'log'}),known=new Set(names());let day='';
+  const tbl=h('table',{class:'log'}),known=new Set(names());
   const fmtDay=new Intl.DateTimeFormat(undefined,{weekday:'long',month:'long',day:'numeric',year:'numeric'});
   const fmtTime=new Intl.DateTimeFormat(undefined,{hour:'2-digit',minute:'2-digit'});
-  for(const e of S.log.entries.slice().reverse()){
+  const whoOf=e=>e.who||(e.source==='gui'?'the app':e.source==='cli'?'command line':e.source);
+  paint=()=>{
+  const q=(S.logQ||'').trim().toLowerCase();let day='';tbl.replaceChildren();
+  const rows=S.log.entries.slice().reverse().filter(e=>!q||(e.name+' '+whoOf(e)+' '+(ACT[e.action]||e.action)).toLowerCase().includes(q));
+  if(!rows.length)tbl.append(h('tr',null,h('td',{colSpan:4,class:'t'},'Nothing in the log matches that.')));
+  for(const e of rows){
     const d=new Date(e.ts),dk=isNaN(d)?e.ts.slice(0,10):fmtDay.format(d);
     if(dk!==day){day=dk;tbl.append(h('tr',{class:'day'},h('td',{colSpan:4},dk)));}
     const cls='act'+(ACT_W.has(e.action)?' w':ACT_D.has(e.action)?' d':'');
@@ -4689,8 +5014,9 @@ function renderActivity(){
       h('td',null,known.has(e.name)
         ?h('button',{class:'n',onclick:()=>go('secrets',{project:null,tags:new Set(),sel:e.name})},e.name)
         :h('span',{class:'n'},e.name)),
-      h('td',{class:'src'},e.source==='gui'?'App':e.source==='cli'?'CLI':e.source)));
-  }
+      h('td',{class:'src',title:whoOf(e)},whoOf(e))));
+  }};
+  paint();
   body.append(tbl);return pane;
 }
 
@@ -5087,13 +5413,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("log", help="show the access log")
     s.add_argument("--tail", type=int, default=0, help="show only the last N lines")
+    s.add_argument("--by", metavar="TEXT",
+                   help="only lines mentioning this agent, folder, secret or action")
     s.set_defaults(func=cmd_log)
 
     s = sub.add_parser("list", help="list secret names (no values)")
     s.add_argument("prefix", nargs="?", help="only names under this folder/project")
     s.add_argument("--tag", action="append", metavar="TAG",
                    help="only secrets carrying this tag (repeat/comma-separate to require several)")
+    s.add_argument("--json", action="store_true",
+                   help="names, projects, fields, tags and dates as JSON — never values")
     s.set_defaults(func=cmd_list)
+
+    s = sub.add_parser("use", help="record which project this repo uses (.envkeep file)")
+    s.add_argument("project", nargs="?", help="project name (omit to show the current one)")
+    s.set_defaults(func=cmd_use)
 
     s = sub.add_parser("folders", help="list folders/projects")
     s.set_defaults(func=cmd_folders)
@@ -5106,7 +5440,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_import)
 
     s = sub.add_parser("env", help="print a whole folder as export/.env lines")
-    s.add_argument("prefix", help="folder/project name")
+    s.add_argument("prefix", nargs="?",
+                   help="folder/project name (default: the one in this repo's .envkeep)")
     s.add_argument("--dotenv", action="store_true",
                    help="KEY=VALUE lines (no 'export '), for writing a .env file")
     s.set_defaults(func=cmd_env)
@@ -5205,9 +5540,29 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_due)
 
     s = sub.add_parser(
+        "scan", help="find vault values left in files, logs or a commit",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="  envkeep scan                  this folder (what git would track)\n"
+               "  envkeep scan logs/ out.txt    these files and folders\n"
+               "  envkeep scan --staged         what is about to be committed\n"
+               "  some-command | envkeep scan - \n"
+               "  envkeep scan --install-hook   check every commit in this repo\n"
+               "prints the file, the line and the secret's name — never a value.\n"
+               "exit status 1 when something is found.\n")
+    s.add_argument("paths", nargs="*", metavar="PATH", help="files or folders (default: .)")
+    s.add_argument("--staged", action="store_true", help="scan what git has staged")
+    s.add_argument("--all", action="store_true",
+                   help="include files git ignores (a local .env will show up)")
+    s.add_argument("--install-hook", action="store_true",
+                   help="add a git pre-commit hook that runs `scan --staged`")
+    s.add_argument("--hook", action="store_true", help=argparse.SUPPRESS)
+    s.set_defaults(func=cmd_scan)
+
+    s = sub.add_parser(
         "run", help="run a command with a project's secrets in its environment",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="  envkeep run my-app -- npm start\n"
+               "  envkeep run -- npm test          (project from this repo's .envkeep)\n"
                "  envkeep run my-app,shared -- ./deploy.sh\n"
                "values go straight into the command's environment: nothing is\n"
                "printed, written to disk, or left in the calling shell.\n")
@@ -5319,7 +5674,10 @@ def main():
     if len(sys.argv) > 2 and sys.argv[1] == "_age-pass":     # internal helper
         sys.exit(_age_pass_child(sys.argv[2:]))
     parser = build_parser()
-    args = parser.parse_args(flags_first(parser, sys.argv[1:]))
+    argv = sys.argv[1:]
+    if argv[:2] == ["run", "--"]:             # no project named: use the repo's
+        argv.insert(1, need_project("", "run PROJECT -- COMMAND"))
+    args = parser.parse_args(flags_first(parser, argv))
     try:
         args.func(args)
     except Locked:
