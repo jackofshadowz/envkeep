@@ -12,7 +12,9 @@ Architecture
                       OS-protected (Touch ID / login gated).
   * CLI (this tool) : `envkeep get NAME` prints exactly one value — what a
                       coding session / Claude Code uses.
-  * GUI             : `envkeep gui` opens a localhost web app for humans.
+  * GUI             : `envkeep gui` opens a localhost web app for humans. Its
+                      page is authored in gui/index.html and embedded below
+                      by scripts/build.py.
 
 No pip dependencies. Requires: `age`, `age-keygen` (brew install age) and the
 macOS `security` tool.
@@ -20,7 +22,7 @@ macOS `security` tool.
 
 from __future__ import annotations
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 import argparse
 import base64
@@ -51,7 +53,8 @@ from pathlib import Path
 # --------------------------------------------------------------------------- #
 
 APP = "envkeep"
-KEYCHAIN_SERVICE = "envkeep"               # macOS Keychain "service" namespace
+# macOS Keychain "service" namespace (overridable so tests never touch real entries)
+KEYCHAIN_SERVICE = os.environ.get("ENVKEEP_KEYCHAIN_SERVICE", "envkeep")
 _CFG_BASE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
 CONFIG_DIR = _CFG_BASE / APP
 # Backward compatibility: keep working for pre-rename ("env-secrets") installs.
@@ -74,6 +77,15 @@ class Busy(Exception):
 
 class Locked(Exception):
     """Raised when the vault key is passphrase-protected and not unlocked."""
+
+
+class Die(SystemExit):
+    """A fatal error. Exits the CLI with `code`; the GUI server catches it and
+    reports `msg` to the page instead of dropping the connection."""
+
+    def __init__(self, msg: str, code: int = 1):
+        super().__init__(code)
+        self.msg = msg
 
 
 def cache_enabled(cfg: dict) -> bool:
@@ -158,7 +170,7 @@ def die(msg: str, code: int = 1):
     # with "envkeep:" on either stream did not get a failure out of envkeep — it
     # failed to start envkeep at all. See `cmd_ping`.
     print(f"envkeep: error: {msg}", file=sys.stderr)
-    sys.exit(code)
+    raise Die(msg, code)
 
 
 def info(msg: str):
@@ -355,25 +367,170 @@ def mutating(fn):
 # --------------------------------------------------------------------------- #
 
 # --------------------------------------------------------------------------- #
-# Passphrase protection of the identity key (openssl AES-256 + PBKDF2)
+# Passphrase protection of the identity key (age scrypt, authenticated)
 # --------------------------------------------------------------------------- #
+#
+# The key file is encrypted with `age -p`: scrypt for the passphrase, and an
+# authenticated cipher, so a wrong passphrase or a tampered file is an error
+# rather than garbage. It is a standard age file — `age -d identity.enc` opens
+# it by hand if envkeep itself is ever unavailable.
+#
+# `age` only reads a passphrase from a terminal. The GUI has none, so the
+# passphrase is answered through a pseudo-terminal by a short-lived helper
+# process (`envkeep _age-pass`). The helper exists because a pty needs fork(),
+# and forking the multi-threaded GUI server directly is not safe.
+#
+# Installs protected before this scheme used `openssl enc -aes-256-cbc`, which
+# has no integrity check. Those files still unlock, and are rewritten in the
+# new format the first time they do.
+
+MIN_PASSPHRASE = 8
+_LEGACY_MAGIC = b"Salted__"                   # openssl enc header
+
 
 def key_protected(cfg: dict) -> bool:
     return bool(cfg.get("key_protected"))
 
 
-def _openssl(args: list, passphrase: str) -> tuple:
-    out = subprocess.run(["openssl", *args, "-pass", "stdin"],
-                         input=(passphrase + "\n").encode(), capture_output=True)
-    return out.returncode == 0, out.stderr.decode().strip()
+def check_passphrase(passphrase: str) -> str | None:
+    """Why this passphrase can't be used, or None when it can."""
+    if len(passphrase) < MIN_PASSPHRASE:
+        return f"passphrase too short (minimum {MIN_PASSPHRASE} characters)"
+    if "\n" in passphrase or "\r" in passphrase:
+        return "passphrase can't contain a line break"
+    return None
 
 
-def encrypt_identity(passphrase: str) -> bool:
-    ok, _ = _openssl(["enc", "-aes-256-cbc", "-pbkdf2", "-iter", "200000", "-salt",
-                      "-in", str(IDENTITY_FILE), "-out", str(ENC_IDENTITY)], passphrase)
-    if ok:
-        ENC_IDENTITY.chmod(0o600)
-    return ok
+def _age_pass_child(argv: list) -> int:
+    """`envkeep _age-pass N ARGS…` — run `age ARGS…` on a pty and answer its
+    passphrase prompt N times with the passphrase read from stdin."""
+    import pty
+    import select
+    answers, args = int(argv[0]), argv[1:]
+    passphrase = sys.stdin.buffer.read().rstrip(b"\n")
+    os.umask(0o077)                           # whatever age writes is private
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.execvp("age", ["age", *args])
+        finally:
+            os._exit(127)
+    seen, sent, deadline = b"", 0, time.time() + 120
+    while time.time() < deadline:
+        ready, _, _ = select.select([fd], [], [], 0.5)
+        if not ready:
+            continue
+        try:
+            chunk = os.read(fd, 65536)
+        except OSError:
+            break                             # child closed the terminal
+        if not chunk:
+            break
+        seen += chunk
+        # answer once per prompt, and only when age is actually waiting on it
+        while (sent < answers and seen.lower().count(b"passphrase") > sent
+               and seen.rstrip().endswith(b":")):
+            os.write(fd, passphrase + b"\n")
+            sent += 1
+    else:
+        os.kill(pid, 9)
+    _, status = os.waitpid(pid, 0)
+    return os.waitstatus_to_exitcode(status)
+
+
+def _age_pass(args: list, passphrase: str, answers: int) -> bool:
+    out = subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "_age-pass", str(answers), *args],
+        input=passphrase.encode(), capture_output=True)
+    return out.returncode == 0
+
+
+def _is_legacy_enc(path: Path) -> bool:
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(len(_LEGACY_MAGIC)) == _LEGACY_MAGIC
+    except OSError:
+        return False
+
+
+def encrypt_identity(passphrase: str, src: Path | None = None) -> bool:
+    """Write identity.enc from a plaintext identity, atomically."""
+    need("age")
+    src = src or IDENTITY_FILE
+    tmp = ENC_IDENTITY.with_name(ENC_IDENTITY.name + ".new")
+    tmp.unlink(missing_ok=True)
+    ok = _age_pass(["-p", "-a", "-o", str(tmp), str(src)], passphrase, answers=2)
+    if ok and tmp.exists() and tmp.stat().st_size:
+        tmp.chmod(0o600)
+        tmp.replace(ENC_IDENTITY)
+        return True
+    tmp.unlink(missing_ok=True)
+    return False
+
+
+def decrypt_identity(passphrase: str, dest: Path) -> bool:
+    """Decrypt identity.enc to `dest` (0600). False on a wrong passphrase.
+
+    The plaintext lands under a temporary name first, so a failed attempt can
+    never leave a half-written or empty key where a good one is expected.
+    """
+    tmp = dest.with_name(dest.name + ".new")
+    tmp.unlink(missing_ok=True)
+    legacy = _is_legacy_enc(ENC_IDENTITY)
+    if legacy:
+        out = subprocess.run(
+            ["openssl", "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "200000",
+             "-in", str(ENC_IDENTITY), "-out", str(tmp), "-pass", "stdin"],
+            input=(passphrase + "\n").encode(), capture_output=True)
+        ok = out.returncode == 0
+    else:
+        need("age")
+        ok = _age_pass(["-d", "-o", str(tmp), str(ENC_IDENTITY)], passphrase, answers=1)
+    # CBC has no integrity check: a wrong passphrase can "succeed" with garbage
+    try:
+        ok = ok and tmp.read_text().lstrip().startswith(("#", "AGE-SECRET-KEY-"))
+    except (OSError, UnicodeDecodeError):
+        ok = False
+    if not ok:
+        tmp.unlink(missing_ok=True)
+        return False
+    tmp.chmod(0o600)
+    tmp.replace(dest)
+    if legacy:                                # upgrade the file while we can
+        encrypt_identity(passphrase, src=dest)
+    return True
+
+
+def protect_key(cfg: dict, passphrase: str):
+    """Encrypt the identity at rest. Raises ValueError with the reason on failure."""
+    if key_protected(cfg):
+        raise ValueError("vault key is already passphrase-protected")
+    if not IDENTITY_FILE.exists():
+        raise ValueError("no identity key found — run `envkeep init` first")
+    problem = check_passphrase(passphrase)
+    if problem:
+        raise ValueError(problem)
+    if not encrypt_identity(passphrase):
+        raise ValueError("could not encrypt the key (is `age` installed?)")
+    # prove the new file opens before the only plaintext copy is deleted
+    if not start_session(cfg, passphrase):
+        ENC_IDENTITY.unlink(missing_ok=True)
+        raise ValueError("the encrypted key did not read back — nothing was changed")
+    IDENTITY_FILE.unlink()
+    cfg["key_protected"] = True
+    save_config(cfg)
+
+
+def unprotect_key(cfg: dict, passphrase: str):
+    """Store the identity unencrypted again. Raises ValueError on failure."""
+    if not key_protected(cfg):
+        raise ValueError("vault key is not passphrase-protected")
+    if not decrypt_identity(passphrase, IDENTITY_FILE):
+        raise ValueError("wrong passphrase")
+    ENC_IDENTITY.unlink(missing_ok=True)
+    cfg["key_protected"] = False
+    save_config(cfg)
+    clear_session()
 
 
 def session_valid() -> bool:
@@ -397,12 +554,9 @@ def clear_session():
 
 
 def start_session(cfg: dict, passphrase: str) -> bool:
-    ok, _ = _openssl(["enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "200000",
-                      "-in", str(ENC_IDENTITY), "-out", str(SESSION_ID)], passphrase)
-    if not ok:
+    if not decrypt_identity(passphrase, SESSION_ID):
         clear_session()
         return False
-    SESSION_ID.chmod(0o600)
     SESSION_EXP.write_text(str(time.time() + cfg.get("unlock_minutes", 15) * 60))
     return True
 
@@ -1113,7 +1267,7 @@ def cmd_doctor(args):
     def check(cond, good, problem, fatal=True):
         (ok if cond else (bad if fatal else warn)).append(good if cond else problem)
 
-    for tool in ("age", "openssl", "git"):
+    for tool in ("age", "git"):
         check(shutil.which(tool) is not None, f"{tool} found",
               f"{tool} is not on PATH", fatal=(tool != "git"))
 
@@ -1264,27 +1418,28 @@ def cmd_lock(args):
     print(msg)
 
 
+def ask_new_passphrase(prompt: str) -> str:
+    p1 = getpass.getpass(prompt)
+    problem = check_passphrase(p1)
+    if problem:
+        die(problem + ".")
+    if p1 != getpass.getpass("Confirm passphrase: "):
+        die("passphrases do not match.")
+    return p1
+
+
 def cmd_protect_key(args):
     """Encrypt the age identity at rest with a passphrase."""
     cfg = require_config()
-    if shutil.which("openssl") is None:
-        die("`openssl` not found.")
     if key_protected(cfg):
         die("vault key is already passphrase-protected.")
     if not IDENTITY_FILE.exists():
         die("no identity key found. Run `envkeep init` first.")
     require_tty("protect-key")
-    p1 = getpass.getpass("New passphrase for your vault key: ")
-    if len(p1) < 6:
-        die("passphrase too short (minimum 6 characters).")
-    if p1 != getpass.getpass("Confirm passphrase: "):
-        die("passphrases do not match.")
-    if not encrypt_identity(p1):
-        die("encryption failed.")
-    IDENTITY_FILE.unlink()
-    cfg["key_protected"] = True
-    save_config(cfg)
-    start_session(cfg, p1)          # keep the current session working
+    try:
+        protect_key(cfg, ask_new_passphrase("New passphrase for your vault key: "))
+    except ValueError as e:
+        die(f"{e}.")
     log_access(cfg, "protect-key")
     print("✓ Vault key encrypted at rest. Unlock per session with `envkeep unlock`")
     print("  (or in the app). ⚠ There is NO recovery if you forget this passphrase.")
@@ -1296,20 +1451,10 @@ def cmd_unprotect_key(args):
     if not key_protected(cfg):
         die("vault key is not passphrase-protected.")
     require_tty("unprotect-key")
-    p = getpass.getpass("Passphrase: ")
-    ok, _ = _openssl(["enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "200000",
-                      "-in", str(ENC_IDENTITY), "-out", str(IDENTITY_FILE)], p)
-    if not ok:
-        try:
-            IDENTITY_FILE.unlink()
-        except OSError:
-            pass
-        die("wrong passphrase.")
-    IDENTITY_FILE.chmod(0o600)
-    ENC_IDENTITY.unlink()
-    cfg["key_protected"] = False
-    save_config(cfg)
-    clear_session()
+    try:
+        unprotect_key(cfg, getpass.getpass("Passphrase: "))
+    except ValueError as e:
+        die(f"{e}.")
     log_access(cfg, "unprotect-key")
     print("✓ Passphrase protection removed.")
 
@@ -1584,6 +1729,65 @@ def cmd_set(args):
     # it meant to store (right length, right digest) without printing a secret
     # into a transcript. Same vocabulary as `envkeep show`.
     print(f"✓ {'Updated' if existed else 'Added'} {name}  ({value_shape(value)})")
+
+
+def rename_secret(cfg: dict, data: dict, old: str, new: str, source: str = "cli"):
+    """Move a secret to a new name, keeping its value and metadata.
+
+    Refuses to land on an existing secret — including one that only differs in
+    separators or case, since those resolve to the same name on read.
+    """
+    new = new.strip().strip("/")
+    if not new:
+        raise ValueError("the new name is empty")
+    if new == old:
+        raise ValueError("that is already its name")
+    clash = match_name([n for n in data["secrets"] if n != old], new)
+    if clash:
+        raise ValueError(f'"{clash}" already exists')
+    was_fresh = cache_fresh(cfg)
+    entry = data["secrets"].pop(old)
+    data["secrets"][new] = entry
+    encrypt_vault(cfg, data)
+    kc_delete(old)
+    cache_index_drop(old)
+    if cache_enabled(cfg) and was_fresh:
+        kc_set(new, secret_value(entry))
+        cache_index_add(new)
+        cache_stamp_write(cfg)
+    git_commit_push(cfg, f"rename {old} -> {new}" + (" (gui)" if source == "gui" else ""))
+    log_access(cfg, "rename", f"{old} -> {new}", source)
+    return new
+
+
+def read_log(tail: int = 0) -> list:
+    """The access log as [{ts, source, action, name}], oldest first."""
+    if not ACCESS_LOG.exists():
+        return []
+    lines = ACCESS_LOG.read_text().splitlines()
+    if tail:
+        lines = lines[-tail:]
+    out = []
+    for line in lines:
+        parts = line.split("\t")
+        if len(parts) >= 3:
+            out.append({"ts": parts[0], "source": parts[1], "action": parts[2],
+                        "name": parts[3] if len(parts) > 3 else ""})
+    return out
+
+
+@mutating
+def cmd_mv(args):
+    """Rename a secret, or move it to another project."""
+    cfg = require_config()
+    git_sync_pull(cfg)
+    data = decrypt_vault(cfg)
+    old = resolve_name(data["secrets"], args.old)
+    try:
+        new = rename_secret(cfg, data, old, args.new)
+    except ValueError as e:
+        die(f"{e}.")
+    print(f"✓ Renamed {old} → {new}")
 
 
 @mutating
@@ -1886,18 +2090,12 @@ def cmd_rotate_identity(args):
     # install the new identity (re-protect with a passphrase if it was protected)
     if was_protected:
         require_tty("rotate-identity")
-        p1 = getpass.getpass("New passphrase for the rotated key: ")
-        if len(p1) < 6:
-            die("passphrase too short (min 6).")
-        if p1 != getpass.getpass("Confirm passphrase: "):
-            die("passphrases do not match.")
-        shutil.copy(tmp, IDENTITY_FILE)
-        IDENTITY_FILE.chmod(0o600)
-        if not encrypt_identity(p1):
+        p1 = ask_new_passphrase("New passphrase for the rotated key: ")
+        if not encrypt_identity(p1, src=tmp):
             die("failed to encrypt the new key.")
-        IDENTITY_FILE.unlink()
         clear_session()
-        start_session(cfg, p1)
+        if not start_session(cfg, p1):
+            die("the rotated key did not read back.")
     else:
         shutil.copy(tmp, IDENTITY_FILE)
         IDENTITY_FILE.chmod(0o600)
@@ -1987,6 +2185,7 @@ def cmd_gui(args):
                 return
             if path == "/api/status":
                 self._send(200, json.dumps({
+                    "version": __version__,
                     "key_protected": key_protected(cfg),
                     "key_locked": key_protected(cfg) and not session_valid(),
                     "totp": bool(cfg.get("totp"))}))
@@ -1997,6 +2196,12 @@ def cmd_gui(args):
                     self._send(200, json.dumps(
                         {"secrets": sorted(data["secrets"]),
                          "tags": {n: secret_tags(v) for n, v in data["secrets"].items()},
+                         # field names and notes — never a value
+                         "meta": {n: {"fields": sorted(secret_fields(v)),
+                                      "notes": secret_notes(v)}
+                                  for n, v in data["secrets"].items()},
+                         "git": is_git_repo(cfg),
+                         "cache": cfg.get("cache", "none"),
                          "members": read_recipients(cfg),
                          "touchid": cfg.get("touchid", False),
                          "totp": bool(cfg.get("totp")),
@@ -2008,18 +2213,30 @@ def cmd_gui(args):
                     if totp_locked():
                         self._send(401, json.dumps({"error": "locked", "totp": True}))
                         return
-                    from urllib.parse import parse_qs, urlparse
                     q = parse_qs(urlparse(self.path).query)
                     name = q.get("name", [""])[0]
                     data = decrypt_vault(cfg)
-                    entry = data["secrets"].get(name)
+                    if name not in data["secrets"]:
+                        self._send(404, json.dumps({"error": f'no secret named "{name}"'}))
+                        return
+                    entry = data["secrets"][name]
                     log_access(cfg, "reveal", name, "gui")
                     self._send(200, json.dumps(
                         {"name": name,
                          "value": secret_value(entry),
+                         "shape": value_shape(secret_value(entry)),
                          "notes": secret_notes(entry),
                          "fields": secret_fields(entry),
                          "tags": secret_tags(entry)}))
+                    return
+                if path == "/api/log":
+                    q = parse_qs(urlparse(self.path).query)
+                    try:
+                        tail = max(1, min(2000, int(q.get("tail", ["300"])[0])))
+                    except ValueError:
+                        tail = 300
+                    self._send(200, json.dumps({"enabled": cfg.get("log", True),
+                                                "entries": read_log(tail)}))
                     return
                 if path == "/api/settings":
                     try:
@@ -2045,6 +2262,8 @@ def cmd_gui(args):
                 self._send(404, json.dumps({"error": "not found"}))
             except Locked:
                 self._send(401, json.dumps({"error": "key_locked"}))
+            except Die as e:
+                self._send(400, json.dumps({"error": e.msg}))
 
         def do_POST(self):
             if not host_ok(self):
@@ -2066,12 +2285,23 @@ def cmd_gui(args):
             path = self.path.split("?", 1)[0]
             try:
                 if path == "/api/set":
-                    name, value = payload["name"].strip(), payload["value"]
-                    if not name or value == "":
-                        raise ValueError("name and value required")
+                    name = (payload.get("name") or "").strip().strip("/")
+                    value = payload.get("value")
+                    if not name:
+                        raise ValueError("a name is required")
                     git_sync_pull(cfg)
                     data = decrypt_vault(cfg)
                     existed = name in data["secrets"]
+                    if not existed:
+                        twin = match_name(data["secrets"], name)
+                        if twin:
+                            raise ValueError(f'"{twin}" already exists')
+                    # no value sent = keep the stored one (editing tags, notes
+                    # or fields shouldn't need the secret itself revealed)
+                    if value is None and existed:
+                        value = secret_value(data["secrets"][name])
+                    if not value:
+                        raise ValueError("a value is required")
                     entry = set_primary_value(data["secrets"].get(name), value)
                     # the GUI explicitly manages metadata; apply it when sent
                     notes, fields = payload.get("notes"), payload.get("fields")
@@ -2088,6 +2318,15 @@ def cmd_gui(args):
                     git_commit_push(cfg, f"set {name} (gui)")
                     log_access(cfg, "update" if existed else "add", name, "gui")
                     self._send(200, json.dumps({"ok": True}))
+                    return
+                if path == "/api/rename":
+                    old = payload.get("from") or ""
+                    git_sync_pull(cfg)
+                    data = decrypt_vault(cfg)
+                    if old not in data["secrets"]:
+                        raise ValueError(f'no secret named "{old}"')
+                    new = rename_secret(cfg, data, old, payload.get("to") or "", "gui")
+                    self._send(200, json.dumps({"ok": True, "name": new}))
                     return
                 if path == "/api/delete":
                     name = payload["name"]
@@ -2116,7 +2355,11 @@ def cmd_gui(args):
                     clear_session()                      # re-lock the passphrase key
                     state["totp_unlocked_until"] = 0.0    # re-require a 2FA code
                     log_access(cfg, "lock", f"{n} cached", "gui")
-                    self._send(200, json.dumps({"ok": True, "count": n}))
+                    self._send(200, json.dumps({
+                        "ok": True, "count": n,
+                        # whether anything now stands in front of a reveal
+                        "gated": bool(key_protected(cfg) or cfg.get("totp")
+                                      or cfg.get("touchid"))}))
                     return
                 if path == "/api/config":
                     key, value = payload.get("key"), payload.get("value")
@@ -2241,45 +2484,20 @@ def cmd_gui(args):
                     self._send(200, json.dumps({"ok": True}))
                     return
                 if path == "/api/protect-key":
-                    if key_protected(cfg):
-                        raise ValueError("already protected")
-                    pw = payload.get("passphrase", "")
-                    if len(pw) < 6:
-                        raise ValueError("passphrase too short (min 6)")
-                    if not IDENTITY_FILE.exists():
-                        raise ValueError("identity not available")
-                    if not encrypt_identity(pw):
-                        raise ValueError("encryption failed")
-                    IDENTITY_FILE.unlink()
-                    cfg["key_protected"] = True
-                    save_config(cfg)
-                    start_session(cfg, pw)
+                    protect_key(cfg, payload.get("passphrase", ""))
                     log_access(cfg, "protect-key", "", "gui")
                     self._send(200, json.dumps({"ok": True}))
                     return
                 if path == "/api/unprotect-key":
-                    if not key_protected(cfg):
-                        raise ValueError("not protected")
-                    ok, _ = _openssl(["enc", "-d", "-aes-256-cbc", "-pbkdf2",
-                                      "-iter", "200000", "-in", str(ENC_IDENTITY),
-                                      "-out", str(IDENTITY_FILE)], payload.get("passphrase", ""))
-                    if not ok:
-                        try:
-                            IDENTITY_FILE.unlink()
-                        except OSError:
-                            pass
-                        raise ValueError("wrong passphrase")
-                    IDENTITY_FILE.chmod(0o600)
-                    ENC_IDENTITY.unlink()
-                    cfg["key_protected"] = False
-                    save_config(cfg)
-                    clear_session()
+                    unprotect_key(cfg, payload.get("passphrase", ""))
                     log_access(cfg, "unprotect-key", "", "gui")
                     self._send(200, json.dumps({"ok": True}))
                     return
                 self._send(404, json.dumps({"error": "not found"}))
             except Locked:
                 self._send(401, json.dumps({"error": "key_locked"}))
+            except Die as e:        # a CLI-style fatal error: report it, don't hang up
+                self._send(400, json.dumps({"error": e.msg}))
             except Exception as e:  # noqa: BLE001 — surface to GUI
                 self._send(400, json.dumps({"error": str(e)}))
 
@@ -2301,1151 +2519,1090 @@ def cmd_gui(args):
 # GUI page
 # --------------------------------------------------------------------------- #
 
+# The page is authored in gui/index.html and embedded here by scripts/build.py,
+# so `envkeep` stays one self-contained file. Edit the source, then rebuild.
+# >>> GUI-BEGIN
 INDEX_HTML = r"""<!doctype html>
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Envkeep</title>
 <style>
+  /* Envkeep's page. Source of truth: gui/index.html — `python3 scripts/build.py`
+     embeds it into the single-file `envkeep` script. */
   :root{
-    --bg:#f7f7f6; --panel:#ffffff; --line:#ececeb; --line-2:#e2e2e0;
-    --ink:#101113; --muted:#6c7076; --muted-2:#9a9ea4;
-    --green:#7fee64; --green-deep:#16341d; --green-tint:#eefbe8; --green-line:#cdeebf;
-    --danger:#e5484d; --danger-tint:#fdeced;
-    --radius:11px; --radius-sm:8px;
-    --shadow-1:0 1px 2px rgba(16,17,19,.05);
-    --shadow-2:0 4px 12px rgba(16,17,19,.06), 0 24px 48px rgba(16,17,19,.10);
-    --mono:"SF Mono","JetBrains Mono",ui-monospace,Menlo,monospace;
-    --sans:-apple-system,"SF Pro Text",system-ui,"Segoe UI",sans-serif;
+    --paper:#f3f4f1; --surface:#ffffff; --raised:#ffffff; --sunk:#eceee9;
+    --ink:#15181a; --ink-2:#4b5156; --muted:#6f767b; --line:#e1e4de; --line-2:#cfd3cc;
+    --brand:#7fee64; --brand-ink:#12301a; --accent:#1c6b2b; --accent-wash:#e6f8df;
+    --accent-line:#bfe9b1;
+    --danger:#c4322f; --danger-wash:#fbeceb; --danger-line:#efc4c2;
+    --warn:#9a5b06; --warn-wash:#fdf3df;
+    --focus:0 0 0 3px rgba(79,190,62,.38);
+    --shadow:0 1px 2px rgba(20,24,26,.06), 0 18px 44px rgba(20,24,26,.14);
+    --mono:"SF Mono",ui-monospace,"JetBrains Mono",Menlo,monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,"Segoe UI",sans-serif;
+    --chrome:0px;              /* height the native title bar takes from the page */
+  }
+  :root[data-theme="dark"]{
+    --paper:#191b1d; --surface:#1f2224; --raised:#272b2d; --sunk:#141617;
+    --ink:#eceeea; --ink-2:#c2c7c3; --muted:#8e959a; --line:#2e3235; --line-2:#3c4145;
+    --accent:#86ee6c; --accent-wash:#1d3320; --accent-line:#2f5a31;
+    --danger:#ff7a73; --danger-wash:#3a1f1e; --danger-line:#6b302d;
+    --warn:#f0b24c; --warn-wash:#33290f;
+    --focus:0 0 0 3px rgba(127,238,100,.32);
+    --shadow:0 1px 2px rgba(0,0,0,.4), 0 18px 44px rgba(0,0,0,.5);
   }
   *{box-sizing:border-box}
   html,body{height:100%}
-  body{margin:0;background:var(--bg);color:var(--ink);font-family:var(--sans);
-       font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased;
-       letter-spacing:-0.005em}
-  button{font-family:inherit}
-  ::selection{background:var(--green);color:var(--green-deep)}
-
-  .app{display:grid;grid-template-columns:252px 1fr;height:100vh}
-
-  /* ---------- sidebar ---------- */
-  .sidebar{background:var(--panel);border-right:1px solid var(--line);
-           display:flex;flex-direction:column;min-height:0}
-  .brand{display:flex;align-items:center;gap:10px;padding:18px 18px 14px}
-  .brand-mark{width:26px;height:26px;border-radius:7px;background:var(--green);
-       display:grid;place-items:center;color:var(--green-deep);font-size:14px;
-       box-shadow:inset 0 0 0 1px rgba(0,0,0,.04)}
-  .brand-name{font-weight:650;font-size:14.5px;letter-spacing:-0.02em}
-  .nav{flex:1;overflow-y:auto;padding:6px 10px}
-  .nav-label{font-size:11px;font-weight:600;letter-spacing:.06em;color:var(--muted-2);
-       text-transform:uppercase;padding:14px 8px 6px}
-  .nav-item{display:flex;align-items:center;gap:9px;width:100%;text-align:left;
-       border:none;background:none;cursor:pointer;color:var(--muted);
-       padding:7px 9px;border-radius:var(--radius-sm);font-size:13.5px;
-       font-weight:500;letter-spacing:-0.01em;transition:background .12s,color .12s}
-  .nav-item:hover{background:#f4f4f3;color:var(--ink)}
-  .nav-item.active{background:var(--green-tint);color:var(--ink);font-weight:600}
-  .nav-item .dot{width:6px;height:6px;border-radius:50%;background:var(--muted-2);flex:none}
-  .nav-item.active .dot{background:var(--green)}
-  .nav-item .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-       font-family:var(--mono);font-size:12.5px}
-  .nav-item .badge{font-size:11px;color:var(--muted-2);font-variant-numeric:tabular-nums}
-  .nav-item.active .badge{color:var(--green-deep)}
-  .sidebar-foot{border-top:1px solid var(--line);padding:12px;display:flex;
-       flex-direction:column;gap:8px}
-  .members{font-size:12px;color:var(--muted-2);padding:0 4px;display:flex;
-       align-items:center;gap:7px}
-
-  /* ---------- main ---------- */
-  .main{min-width:0;overflow-y:auto;display:flex;flex-direction:column}
-  .topbar{position:sticky;top:0;z-index:5;background:rgba(247,247,246,.85);
-       backdrop-filter:saturate(180%) blur(12px);
-       border-bottom:1px solid var(--line);
-       padding:16px 26px;display:flex;align-items:center;gap:16px}
-  .crumbs{display:flex;align-items:baseline;gap:10px;min-width:0}
-  .crumbs h1{margin:0;font-size:19px;font-weight:650;letter-spacing:-0.025em;
-       white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-  .crumbs .count{font-size:13px;color:var(--muted-2);font-variant-numeric:tabular-nums}
-  .topbar .sp{flex:1}
-  .search{position:relative}
-  .search svg{position:absolute;left:11px;top:50%;transform:translateY(-50%);
-       color:var(--muted-2);pointer-events:none}
-  .search input{width:230px;padding:8px 12px 8px 32px;border:1px solid var(--line-2);
-       background:var(--panel);border-radius:9px;font-size:13px;color:var(--ink);
-       outline:none;transition:border-color .12s,box-shadow .12s}
-  .search input::placeholder{color:var(--muted-2)}
-  .search input:focus{border-color:var(--green-line);
-       box-shadow:0 0 0 3px rgba(127,238,100,.25)}
-
-  .btn{display:inline-flex;align-items:center;gap:7px;border-radius:9px;
-       padding:8px 13px;font-size:13px;font-weight:550;cursor:pointer;
-       border:1px solid var(--line-2);background:var(--panel);color:var(--ink);
-       transition:background .12s,border-color .12s,transform .04s,box-shadow .12s;
-       white-space:nowrap}
-  .btn:hover{background:#fbfbfa;border-color:#d6d6d3}
-  .btn:active{transform:translateY(1px)}
-  .btn.primary{background:var(--green);border-color:transparent;color:var(--green-deep);
-       font-weight:650;box-shadow:var(--shadow-1)}
-  .btn.primary:hover{background:#74e657;filter:saturate(1.05)}
-  .btn.ghost{background:transparent;border-color:var(--line-2)}
-  .btn.danger{color:var(--danger);border-color:#f0c7c9}
-  .btn.danger:hover{background:var(--danger-tint);border-color:#e9b3b6}
-  .btn.block{width:100%;justify-content:center}
-  .btn.sm{padding:5px 9px;font-size:12px;border-radius:7px}
-
-  .folderbar{display:flex;align-items:center;gap:8px;padding:12px 26px;
-       border-bottom:1px solid var(--line);background:var(--panel)}
-  .folderbar[hidden]{display:none}
+  body{margin:0;background:var(--paper);color:var(--ink);font:13.5px/1.5 var(--sans);
+       -webkit-font-smoothing:antialiased;overflow:hidden}
+  button,input,textarea,select{font:inherit;color:inherit}
+  button{cursor:pointer}
   [hidden]{display:none !important}
-  .folderbar .fb-name{font-family:var(--mono);font-size:12.5px;color:var(--muted);
-       background:var(--green-tint);border:1px solid var(--green-line);
-       padding:3px 9px;border-radius:20px}
-  .folderbar .sp{flex:1}
+  ::selection{background:var(--brand);color:var(--brand-ink)}
+  :focus{outline:none}
+  :focus-visible{box-shadow:var(--focus);border-radius:7px}
+  .mono{font-family:var(--mono)}
+  .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+  svg{flex:none}
 
-  /* ---------- table ---------- */
-  .table-wrap{padding:8px 26px 40px}
-  table.tbl{width:100%;border-collapse:collapse;table-layout:fixed}
-  .tbl th:first-child,.tbl td:first-child{width:34%}
-  .tbl th:last-child,.tbl td:last-child{width:162px}
-  .tbl thead th{text-align:left;font-size:11px;font-weight:600;letter-spacing:.05em;
-       text-transform:uppercase;color:var(--muted-2);padding:14px 14px 10px;
-       border-bottom:1px solid var(--line)}
-  .tbl th.ta-r,.tbl td.ta-r{text-align:right}
-  .tbl tbody tr{border-bottom:1px solid var(--line);transition:background .1s}
-  .tbl tbody tr:hover{background:#fbfbfa}
-  .tbl td{padding:13px 14px;vertical-align:middle}
-  .key{font-family:var(--mono);font-size:13px;font-weight:600;color:var(--ink);
+  /* ---------- frame ---------- */
+  .app{display:grid;grid-template-columns:212px minmax(0,1fr);height:100vh}
+  .sidebar{display:flex;flex-direction:column;min-height:0;background:var(--paper);
+       border-right:1px solid var(--line);padding-top:var(--chrome)}
+  .brand{display:flex;align-items:center;gap:9px;padding:14px 16px 10px;font-weight:650;
+       font-size:14px;letter-spacing:-.015em}
+  .brand i{width:22px;height:22px;border-radius:6px;background:var(--brand);
+       display:grid;place-items:center;color:var(--brand-ink)}
+  .nav{flex:1;overflow-y:auto;padding:4px 8px 10px}
+  .nav h2{margin:16px 8px 4px;font-size:11.5px;font-weight:600;color:var(--muted)}
+  .nav-item{display:flex;align-items:center;gap:8px;width:100%;border:0;background:none;
+       text-align:left;padding:5px 8px;border-radius:7px;color:var(--ink-2);font-size:13px}
+  .nav-item:hover{background:var(--sunk);color:var(--ink)}
+  .nav-item[aria-current="true"]{background:var(--surface);color:var(--ink);font-weight:600;
+       box-shadow:0 0 0 1px var(--line)}
+  .nav-item .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .nav-item .ct{font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .nav-item svg{color:var(--muted)}
+  .nav-item[aria-current="true"] svg{color:var(--accent)}
+  .side-foot{border-top:1px solid var(--line);padding:8px}
+  .side-foot .who{padding:6px 8px 2px;font-size:11.5px;color:var(--muted)}
+
+  .main{min-width:0;min-height:0;display:flex;background:var(--surface)}
+  .pane{min-width:0;min-height:0;display:flex;flex-direction:column}
+  .pane-head{display:flex;align-items:center;gap:10px;min-height:52px;
+       padding:calc(10px + var(--chrome)) 16px 10px;border-bottom:1px solid var(--line)}
+  .pane-head h1{margin:0;font-size:15px;font-weight:650;letter-spacing:-.015em;
+       min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pane-head .sub{color:var(--muted);font-size:12.5px;white-space:nowrap}
+  .pane-body{flex:1;min-height:0;overflow-y:auto}
+  .grow{flex:1}
+
+  /* ---------- controls ---------- */
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;
+       border:1px solid var(--line-2);background:var(--raised);border-radius:8px;
+       padding:6px 11px;font-size:13px;font-weight:550;line-height:1.3}
+  .btn:hover{border-color:var(--muted)}
+  .btn:active{transform:translateY(.5px)}
+  .btn.primary{background:var(--brand);border-color:transparent;color:var(--brand-ink);font-weight:650}
+  .btn.primary:hover{filter:brightness(.95)}
+  .btn.danger{color:var(--danger);border-color:var(--danger-line)}
+  .btn.danger:hover{background:var(--danger-wash)}
+  .btn.quiet{border-color:transparent;background:none;color:var(--ink-2)}
+  .btn.quiet:hover{background:var(--sunk);color:var(--ink)}
+  .btn.sm{padding:4px 8px;font-size:12px;border-radius:7px}
+  .btn[disabled]{opacity:.5;cursor:default}
+  .icon{display:grid;place-items:center;width:28px;height:28px;border:0;background:none;
+       border-radius:7px;color:var(--muted)}
+  .icon:hover{background:var(--sunk);color:var(--ink)}
+  .icon.danger:hover{background:var(--danger-wash);color:var(--danger)}
+  .field,.area{width:100%;border:1px solid var(--line-2);background:var(--surface);
+       border-radius:8px;padding:7px 10px;font-size:13px}
+  .field:focus,.area:focus{border-color:var(--accent);box-shadow:var(--focus)}
+  .field::placeholder,.area::placeholder{color:var(--muted);opacity:.8}
+  .area{resize:vertical;min-height:70px;line-height:1.5;display:block}
+  .field.mono,.area.mono{font-size:12.5px}
+  kbd{font:600 10.5px/1 var(--mono);color:var(--muted);border:1px solid var(--line-2);
+       border-bottom-width:2px;border-radius:5px;padding:3px 5px 2px;background:var(--surface)}
+  .chip{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;line-height:1.5;
+       padding:0 7px;border-radius:20px;border:1px solid var(--line);color:var(--ink-2);
+       background:var(--sunk);white-space:nowrap}
+  button.chip:hover{border-color:var(--accent-line);color:var(--ink)}
+  .chip.on{background:var(--accent-wash);border-color:var(--accent-line);color:var(--accent)}
+
+  /* ---------- list pane ---------- */
+  .list{width:340px;flex:none;border-right:1px solid var(--line);background:var(--surface)}
+  .search{position:relative;flex:1;min-width:0}
+  .search svg{position:absolute;left:9px;top:50%;transform:translateY(-50%);color:var(--muted);
+       pointer-events:none}
+  .search .field{padding-left:30px;padding-right:30px;background:var(--paper)}
+  .search kbd{position:absolute;right:8px;top:50%;transform:translateY(-50%)}
+  .scope{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 16px;
+       border-bottom:1px solid var(--line);font-size:12.5px;color:var(--muted)}
+  .scope b{color:var(--ink);font-weight:600}
+  .group{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:8px;
+       padding:6px 16px;background:var(--paper);border-bottom:1px solid var(--line);
+       font:600 12px var(--mono);color:var(--ink-2)}
+  .group .ct{font-family:var(--sans);font-weight:500;color:var(--muted)}
+  .row{display:flex;align-items:center;gap:8px;width:100%;border:0;background:none;
+       text-align:left;padding:9px 12px 9px 16px;border-bottom:1px solid var(--line);
+       border-left:3px solid transparent}
+  .row:hover{background:var(--paper)}
+  .row[aria-selected="true"]{background:var(--accent-wash);border-left-color:var(--brand)}
+  .row .txt{flex:1;min-width:0}
+  .row .key{font:600 12.5px var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .row .meta{display:flex;align-items:center;gap:5px;margin-top:3px;min-height:18px;
+       font-size:11.5px;color:var(--muted);overflow:hidden;white-space:nowrap}
+  .row .quick{opacity:0}
+  .row:hover .quick,.row:focus-within .quick,.row[aria-selected="true"] .quick{opacity:1}
+  .blank{padding:44px 24px;text-align:center;color:var(--muted)}
+  .blank strong{display:block;color:var(--ink);font-size:14px;font-weight:600;margin-bottom:4px}
+  .blank .btn{margin-top:14px}
+  .blank code{font:12px var(--mono);background:var(--sunk);padding:2px 6px;border-radius:5px;
+       color:var(--ink-2)}
+
+  /* ---------- detail pane ---------- */
+  .detail{flex:1;background:var(--surface)}
+  .detail .pane-body{padding:22px 26px 60px}
+  .wrap{max-width:640px}
+  .path{font:12.5px var(--mono);color:var(--muted);margin-bottom:2px}
+  .title{font:650 21px/1.25 var(--mono);letter-spacing:-.02em;margin:0 0 10px;
+       overflow-wrap:anywhere}
+  .tags{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:18px}
+  .sect{margin-top:24px}
+  .sect > h3{margin:0 0 8px;font-size:12.5px;font-weight:600;color:var(--muted)}
+
+  /* the value strip — the one loud element */
+  .strip{border:1px solid var(--line-2);border-radius:11px;background:var(--paper);overflow:hidden}
+  .strip-top{display:flex;align-items:flex-start;gap:8px;padding:12px 10px 12px 14px}
+  .strip-val{flex:1;min-width:0;font:13px/1.6 var(--mono);color:var(--muted);
+       overflow-wrap:anywhere;white-space:pre-wrap;max-height:220px;overflow-y:auto;
+       padding-top:2px;letter-spacing:.02em}
+  .strip.open{border-color:var(--accent-line);background:var(--surface)}
+  .strip.open .strip-val{color:var(--ink);letter-spacing:0;user-select:all}
+  .strip-foot{display:flex;align-items:center;gap:10px;padding:7px 14px;font-size:11.5px;
+       color:var(--muted);border-top:1px solid var(--line)}
+  .strip-foot .shape{font-family:var(--mono);flex:1;min-width:0;overflow:hidden;
+       text-overflow:ellipsis;white-space:nowrap}
+  .fuse{height:2px;background:var(--brand);transform-origin:left;
+       animation:fuse linear forwards}
+  @keyframes fuse{from{transform:scaleX(1)}to{transform:scaleX(0)}}
+
+  .kv{border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  .kv-row{display:flex;align-items:center;gap:8px;padding:6px 6px 6px 12px;
+       border-top:1px solid var(--line);min-height:40px}
+  .kv-row:first-child{border-top:0}
+  .kv-row .k{width:130px;flex:none;font:600 12px var(--mono);color:var(--ink-2);
        overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .tag{display:inline-block;margin-top:4px;font-family:var(--mono);font-size:11px;
-       color:var(--muted);background:#f2f2f1;border:1px solid var(--line);
-       padding:1px 7px;border-radius:6px}
-  .ttags{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}
-  .ttag{font-family:var(--mono);font-size:10.5px;color:var(--green-deep);
-       background:var(--green-tint);border:1px solid var(--green-line);
-       padding:1px 7px;border-radius:6px;cursor:pointer;transition:filter .1s}
-  .ttag:hover{filter:brightness(.97)}
-  .ttag::before{content:"#";opacity:.5}
-  /* ---------- tag filter bar ---------- */
-  .tagbar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:10px 26px;
-       border-bottom:1px solid var(--line);background:var(--panel)}
-  .tagbar[hidden]{display:none}
-  .tagbar .tb-lbl{font-size:11px;font-weight:600;letter-spacing:.05em;
-       text-transform:uppercase;color:var(--muted-2);margin-right:2px}
-  .tagbar .chip{font-family:var(--mono);font-size:11.5px;color:var(--muted);
-       background:#f2f2f1;border:1px solid var(--line);padding:2px 9px;border-radius:20px;
-       cursor:pointer;transition:background .12s,color .12s,border-color .12s}
-  .tagbar .chip:hover{border-color:var(--green-line)}
-  .tagbar .chip .ct{opacity:.5;font-variant-numeric:tabular-nums;margin-left:4px}
-  .tagbar .chip.on{color:var(--green-deep);background:var(--green-tint);
-       border-color:var(--green-line)}
-  .tagbar .tb-clear{margin-left:auto;font-size:12px;color:var(--muted-2);
-       background:none;border:none;cursor:pointer}
-  .tagbar .tb-clear:hover{color:var(--ink)}
-  .val{display:flex;align-items:center;gap:8px;min-width:0}
-  .val code{font-family:var(--mono);font-size:12.5px;color:var(--muted);
-       flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .val.shown code{color:var(--ink)}
-  .iconbtn{display:grid;place-items:center;width:30px;height:30px;border-radius:8px;
-       border:1px solid transparent;background:none;cursor:pointer;color:var(--muted);
-       transition:background .12s,color .12s,border-color .12s}
-  .iconbtn:hover{background:#f1f1f0;color:var(--ink);border-color:var(--line)}
-  .iconbtn.danger:hover{background:var(--danger-tint);color:var(--danger);border-color:#f0c7c9}
-  .row-actions{display:inline-flex;gap:4px;justify-content:flex-end}
-  tbody tr{animation:rowin .3s ease both}
-  @keyframes rowin{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
+  .kv-row .v{flex:1;min-width:0;font:12.5px var(--mono);overflow:hidden;text-overflow:ellipsis;
+       white-space:nowrap;color:var(--muted)}
+  .kv-row .v.open{color:var(--ink);user-select:all}
+  .cmd{display:flex;align-items:center;gap:8px;padding:6px 6px 6px 12px;
+       border-top:1px solid var(--line);min-height:40px}
+  .cmd:first-child{border-top:0}
+  .cmd .what{width:130px;flex:none;font-size:12.5px;color:var(--ink-2)}
+  .cmd code{flex:1;min-width:0;font:12px var(--mono);overflow:hidden;text-overflow:ellipsis;
+       white-space:nowrap}
+  .notes{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink-2);margin:0}
+  .hint{font-size:12px;color:var(--muted);margin:6px 0 0}
+  .hint.warn{color:var(--warn);font-weight:600}
 
-  .empty{text-align:center;color:var(--muted-2);padding:70px 20px;font-size:14px}
-  .empty .big{font-size:15px;color:var(--muted);font-weight:550;margin-bottom:4px}
+  /* edit form */
+  .form label{display:block;font-size:12.5px;font-weight:600;color:var(--ink-2);margin:16px 0 5px}
+  .form label small{font-weight:400;color:var(--muted);font-size:12px}
+  .two{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:10px}
+  .frow{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr) 28px;gap:6px;margin-bottom:6px}
+  .form-actions{display:flex;gap:8px;align-items:center;margin-top:24px;padding-top:16px;
+       border-top:1px solid var(--line)}
+
+  /* ---------- activity ---------- */
+  .page{flex:1}
+  .page .pane-body{padding:8px 26px 60px}
+  .log{width:100%;border-collapse:collapse;font-size:12.5px;max-width:860px}
+  .log td{padding:7px 10px 7px 0;border-bottom:1px solid var(--line);vertical-align:baseline}
+  .log .day td{padding-top:20px;font-weight:600;color:var(--ink);border-bottom-color:var(--line-2)}
+  .log .t{width:70px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .log .a{width:130px}
+  .log .src{width:60px;color:var(--muted);text-align:right}
+  .log .n{font-family:var(--mono);overflow-wrap:anywhere}
+  .log button.n{border:0;background:none;padding:0;text-align:left;color:var(--accent)}
+  .log button.n:hover{text-decoration:underline}
+  .act{display:inline-block;padding:0 7px;border-radius:5px;background:var(--sunk);color:var(--ink-2)}
+  .act.w{background:var(--accent-wash);color:var(--accent)}
+  .act.d{background:var(--danger-wash);color:var(--danger)}
 
   /* ---------- settings ---------- */
-  .settings{padding:14px 26px 48px;max-width:720px}
-  .set-card{background:var(--panel);border:1px solid var(--line);border-radius:12px;
-       padding:6px 18px;margin-bottom:18px}
-  .set-card h3{font-size:13px;font-weight:650;letter-spacing:-0.01em;margin:16px 2px 10px;
-       display:flex;align-items:center;gap:8px}
-  .set-row{display:flex;align-items:center;gap:16px;padding:13px 2px;
-       border-top:1px solid var(--line)}
-  .set-row:first-of-type{border-top:none}
-  .set-row > div:first-child{flex:1;min-width:0}
-  .set-label{font-size:13.5px;font-weight:550}
-  .set-help{font-size:12px;color:var(--muted-2);margin-top:2px}
-  .seg{display:inline-flex;border:1px solid var(--line-2);border-radius:9px;overflow:hidden}
-  .seg button{border:none;background:var(--panel);color:var(--muted);padding:7px 13px;
-       font-size:12.5px;font-weight:550;cursor:pointer}
-  .seg button.on{background:var(--green-tint);color:var(--green-deep)}
-  .set-num{width:74px;padding:8px 10px;border:1px solid var(--line-2);border-radius:8px;
-       font-size:13px;font-family:var(--mono);text-align:right;outline:none}
-  .set-num:focus{border-color:var(--green-line);box-shadow:0 0 0 3px rgba(127,238,100,.25)}
-  .switch{position:relative;display:inline-block;width:42px;height:24px;flex:none}
-  .switch input{opacity:0;width:0;height:0}
-  .switch span{position:absolute;inset:0;background:#d7d7d4;border-radius:24px;
-       cursor:pointer;transition:.18s}
-  .switch span:before{content:"";position:absolute;height:18px;width:18px;left:3px;top:3px;
-       background:#fff;border-radius:50%;transition:.18s;box-shadow:0 1px 2px rgba(0,0,0,.2)}
-  .switch input:checked + span{background:var(--green)}
-  .switch input:checked + span:before{transform:translateX(18px)}
-  .set-kv{display:flex;align-items:center;gap:12px;padding:11px 2px;border-top:1px solid var(--line);
-       font-size:13px}
-  .set-kv:first-of-type{border-top:none}
-  .set-kv > span:first-child{width:120px;color:var(--muted);flex:none}
-  .set-kv code{font-family:var(--mono);font-size:12px;color:var(--ink);flex:1;
-       overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .set-member{display:flex;align-items:center;gap:10px;padding:9px 2px;border-top:1px solid var(--line);
-       font-size:12.5px}
-  .set-member b{font-weight:600;min-width:90px}
-  .set-member code{font-family:var(--mono);font-size:11.5px;color:var(--muted);
-       overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
-  .set-add{display:flex;gap:8px;margin:12px 0 4px}
-  .set-add input{flex:1;min-width:0;border:1px solid var(--line-2);border-radius:8px;
-       padding:8px 11px;font-size:12.5px;font-family:var(--mono);outline:none}
-  .set-add input:focus{border-color:var(--green-line);box-shadow:0 0 0 3px rgba(127,238,100,.25)}
-  .set-add input:first-child{flex:0 0 130px}
+  .settings{max-width:680px;padding-top:6px}
+  .settings section{padding:22px 0;border-bottom:1px solid var(--line)}
+  .settings section:last-child{border-bottom:0}
+  .settings h2{margin:0 0 4px;font-size:14px;font-weight:650}
+  .settings h2 .state{font-weight:500;font-size:12px;margin-left:8px;color:var(--muted)}
+  .settings h2 .state.on{color:var(--accent)}
+  .settings p.lede{margin:0 0 12px;color:var(--muted);max-width:60ch}
+  .opt{display:flex;align-items:center;gap:16px;padding:10px 0;border-top:1px solid var(--line)}
+  .opt:first-of-type{border-top:0}
+  .opt > div:first-child{flex:1;min-width:0}
+  .opt b{font-weight:600;display:block}
+  .opt span.help{color:var(--muted);font-size:12.5px}
+  .seg{display:inline-flex;border:1px solid var(--line-2);border-radius:8px;overflow:hidden;flex:none}
+  .seg button{border:0;border-left:1px solid var(--line-2);background:var(--raised);
+       padding:5px 11px;font-size:12.5px;font-weight:550;color:var(--ink-2)}
+  .seg button:first-child{border-left:0}
+  .seg button[aria-pressed="true"]{background:var(--accent-wash);color:var(--accent)}
+  .num{width:66px;text-align:right;font-family:var(--mono)}
+  .switch{position:relative;width:38px;height:22px;flex:none}
+  .switch input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer}
+  .switch span{position:absolute;inset:0;background:var(--line-2);border-radius:22px;
+       pointer-events:none;transition:background .15s}
+  .switch span:before{content:"";position:absolute;width:16px;height:16px;left:3px;top:3px;
+       border-radius:50%;background:#fff;transition:transform .15s;box-shadow:0 1px 2px rgba(0,0,0,.25)}
+  .switch input:checked + span{background:var(--brand)}
+  .switch input:checked + span:before{transform:translateX(16px)}
+  .switch input:focus-visible + span{box-shadow:var(--focus)}
+  .inline{display:flex;gap:8px;align-items:center;margin-top:10px}
+  .inline .field{flex:1;min-width:0}
 
-  /* ---------- modal ---------- */
-  .overlay{position:fixed;inset:0;background:rgba(16,17,19,.32);
-       backdrop-filter:blur(3px);display:grid;place-items:center;z-index:50;
-       animation:fade .15s ease}
-  .overlay[hidden]{display:none}
-  @keyframes fade{from{opacity:0}to{opacity:1}}
-  .dialog{background:var(--panel);border:1px solid var(--line);border-radius:16px;
-       box-shadow:var(--shadow-2);width:440px;max-width:calc(100vw - 40px);
-       padding:22px 22px 18px;animation:pop .18s cubic-bezier(.2,.9,.3,1.2)}
-  .dialog.sm{width:380px}
-  @keyframes pop{from{opacity:0;transform:scale(.96) translateY(6px)}to{opacity:1;transform:none}}
-  .dialog h2{margin:0 0 16px;font-size:17px;font-weight:650;letter-spacing:-0.02em}
-  .dialog label{display:block;font-size:12px;font-weight:600;color:var(--muted);
-       margin:14px 0 6px;letter-spacing:-0.01em}
-  .dialog input,.dialog textarea{width:100%;border:1px solid var(--line-2);
-       background:#fcfcfb;border-radius:9px;padding:10px 12px;font-size:13px;
-       color:var(--ink);outline:none;font-family:var(--mono);
-       transition:border-color .12s,box-shadow .12s}
-  .dialog input:focus,.dialog textarea:focus{border-color:var(--green-line);
-       background:#fff;box-shadow:0 0 0 3px rgba(127,238,100,.25)}
-  .dialog textarea{resize:vertical;min-height:74px;line-height:1.5}
-  .dialog input:disabled{color:var(--muted);background:#f3f3f2;cursor:not-allowed;
-       box-shadow:none;border-color:var(--line)}
-  .dialog .hint.warn{color:var(--warn,#b45309);font-weight:600;}
-  .dialog .hint{font-size:11.5px;color:var(--muted-2);margin:6px 2px 0;
-       font-family:var(--sans)}
-  .dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:20px}
-  .dialog p.muted{color:var(--muted);font-size:13px;margin:0}
-  .dialog p.muted b{color:var(--ink);font-family:var(--mono);font-weight:600}
+  /* ---------- lock screen ---------- */
+  .gate{position:fixed;inset:0;z-index:40;background:var(--paper);display:grid;place-items:center;
+       padding:24px}
+  .gate form{width:320px;max-width:100%;text-align:center}
+  .gate .seal{width:56px;height:56px;border-radius:15px;background:var(--brand);color:var(--brand-ink);
+       display:grid;place-items:center;margin:0 auto 18px}
+  .gate h1{margin:0 0 6px;font-size:19px;font-weight:650;letter-spacing:-.02em}
+  .gate p{margin:0 0 18px;color:var(--muted)}
+  .gate .field{text-align:center;padding:9px 12px;margin-bottom:10px}
+  .gate .btn{width:100%;padding:8px}
+  .gate .err{color:var(--danger);min-height:20px;margin:10px 0 0;font-size:12.5px}
 
-  /* ---------- toast ---------- */
-  .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%) translateY(8px);
-       background:var(--ink);color:#fff;padding:10px 16px;border-radius:10px;
-       font-size:13px;font-weight:500;opacity:0;pointer-events:none;z-index:80;
-       box-shadow:var(--shadow-2);transition:opacity .18s,transform .18s;
-       display:flex;align-items:center;gap:9px;max-width:80vw}
-  .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
-  .toast .ok{color:var(--green)}
-  .toast code{font-family:var(--mono);font-size:12px;color:#dfe3df}
+  /* ---------- overlays ---------- */
+  .veil{position:fixed;inset:0;z-index:60;background:rgba(15,18,19,.38);display:grid;
+       place-items:center;padding:20px;animation:fade .12s ease}
+  @keyframes fade{from{opacity:0}}
+  .dialog{width:400px;max-width:100%;background:var(--raised);border:1px solid var(--line);
+       border-radius:14px;box-shadow:var(--shadow);padding:20px}
+  .dialog h2{margin:0 0 8px;font-size:15.5px;font-weight:650}
+  .dialog p{margin:0;color:var(--ink-2);overflow-wrap:anywhere}
+  .dialog p b{font-family:var(--mono);font-weight:600;color:var(--ink)}
+  .dialog .field{margin-top:14px}
+  .dialog .code{text-align:center;font:600 22px var(--mono);letter-spacing:.3em}
+  .dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+  .palette{align-items:start;padding-top:12vh}
+  .palette .panel{width:560px;max-width:100%;background:var(--raised);border:1px solid var(--line);
+       border-radius:13px;box-shadow:var(--shadow);overflow:hidden}
+  .palette input{width:100%;border:0;border-bottom:1px solid var(--line);background:none;
+       padding:14px 16px;font-size:15px}
+  .palette .results{max-height:52vh;overflow-y:auto;padding:6px}
+  .palette .o{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px}
+  .palette .o[aria-selected="true"]{background:var(--accent-wash)}
+  .palette .o .l{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .palette .o .l b{font:600 12.5px var(--mono)}
+  .palette .o .kind{font-size:11.5px;color:var(--muted)}
+  .palette .none{padding:22px;text-align:center;color:var(--muted)}
+  .toast{position:fixed;left:50%;bottom:22px;z-index:80;transform:translate(-50%,10px);
+       max-width:min(560px,90vw);display:flex;align-items:flex-start;gap:9px;
+       background:var(--ink);color:var(--paper);padding:9px 14px;border-radius:10px;
+       box-shadow:var(--shadow);font-size:13px;opacity:0;pointer-events:none;
+       transition:opacity .16s,transform .16s}
+  .toast.show{opacity:1;transform:translate(-50%,0)}
+  .toast svg{margin-top:2px;color:var(--brand)}
+  .toast.bad svg{color:#ff8f88}
+  .toast.warn svg{color:#f3bd5d}
+  .toast code{font:12px var(--mono);opacity:.8;overflow-wrap:anywhere}
 
-  /* ---------- command palette ---------- */
-  .cmdk{align-items:flex-start;padding-top:12vh}
-  .cmdk .panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;
-       box-shadow:var(--shadow-2);width:580px;max-width:calc(100vw - 40px);overflow:hidden;
-       animation:pop .16s cubic-bezier(.2,.9,.3,1.2)}
-  .cmdk input{width:100%;border:none;border-bottom:1px solid var(--line);padding:16px 18px;
-       font-size:15px;font-family:var(--sans);outline:none;color:var(--ink);background:none;
-       letter-spacing:-0.01em}
-  .cmdk input::placeholder{color:var(--muted-2)}
-  .cmdk .results{max-height:54vh;overflow-y:auto;padding:7px}
-  .cmdk .opt{display:flex;align-items:center;gap:11px;padding:10px 12px;border-radius:9px;
-       cursor:pointer;color:var(--ink);font-size:13.5px}
-  .cmdk .opt .ic{width:26px;height:26px;border-radius:7px;background:#f2f2f1;display:grid;
-       place-items:center;color:var(--muted);flex:none;font-size:12px;font-weight:700;
-       font-family:var(--mono)}
-  .cmdk .opt .lbl{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .cmdk .opt .lbl b{font-weight:600}
-  .cmdk .opt .kind{font-size:10.5px;color:var(--muted-2);font-family:var(--mono);
-       text-transform:uppercase;letter-spacing:.05em}
-  .cmdk .opt.active{background:var(--green-tint)}
-  .cmdk .opt.active .ic{background:#fff;color:var(--green-deep)}
-  .cmdk .none{padding:26px;text-align:center;color:var(--muted-2);font-size:13px}
-  .kbd{display:inline-flex;align-items:center;gap:4px;cursor:pointer}
-  .kbd b{font:600 11px/1 var(--mono);background:#f1f1f0;border:1px solid var(--line-2);
-       border-bottom-width:2px;border-radius:5px;padding:4px 5px 3px;color:var(--muted)}
-  .kbd:hover b{background:#eaeae9;color:var(--ink)}
+  /* ---------- small windows ---------- */
+  @media (max-width:1020px){
+    .list{width:auto;flex:1;border-right:0}
+    .main.has-sel .list{display:none}
+    .main:not(.has-sel) .detail{display:none}
+  }
+  @media (min-width:1021px){.back{display:none}}
+  @media (max-width:540px){
+    .app{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+    .sidebar{border-right:0;border-bottom:1px solid var(--line)}
+    .brand,.nav h2,.side-foot .who{display:none}
+    .nav{display:flex;gap:4px;overflow-x:auto;padding:8px}
+    .nav-item{width:auto;flex:none}
+    .side-foot{display:flex;border-top:0;padding:0 8px 8px;gap:4px}
+    .side-foot .nav-item{width:auto}
+  }
+  @media (prefers-reduced-motion:reduce){*{animation-duration:.01ms !important;transition:none !important}
+    .fuse{animation:none;transform:scaleX(1)}}
 </style></head>
 <body>
-<div class="app">
+<div class="app" id="app" hidden>
   <aside class="sidebar">
-    <div class="brand">
-      <div class="brand-mark">&#9670;</div>
-      <div class="brand-name">Envkeep</div>
-    </div>
-    <nav class="nav" id="nav"></nav>
-    <div class="sidebar-foot">
-      <button class="btn ghost block" id="settingsBtn">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-          stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-        Settings</button>
-      <button class="btn ghost block" id="lockBtn">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-          stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <rect x="3" y="11" width="18" height="11" rx="2"/>
-          <path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
-        Lock (purge cache)</button>
-      <div class="members" id="memcount">&hellip;</div>
-    </div>
+    <div class="brand"><i><svg width="12" height="12" viewBox="0 0 12 12"><path d="M6 0l6 6-6 6-6-6z" fill="currentColor"/></svg></i>Envkeep</div>
+    <nav class="nav" id="nav" aria-label="Vault"></nav>
+    <div class="side-foot" id="sideFoot"></div>
   </aside>
-
-  <main class="main">
-    <header class="topbar">
-      <div class="crumbs">
-        <h1 id="viewTitle">All secrets</h1>
-        <span class="count" id="viewCount"></span>
-      </div>
-      <div class="sp"></div>
-      <div class="search">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-          stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
-        <input id="search" placeholder="Search secrets" autocomplete="off">
-      </div>
-      <span class="kbd" id="cmdkBtn" title="Command palette"><b>&#8984;</b><b>K</b></span>
-      <button class="btn primary" id="newBtn">
-        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-          stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-        New secret</button>
-    </header>
-
-    <div class="folderbar" id="folderbar" hidden>
-      <span class="fb-name" id="fbName"></span>
-      <span class="sp"></span>
-      <button class="btn sm" id="copyEnv">Copy <code>env</code> cmd</button>
-      <button class="btn sm" id="copyDotenv">Copy <code>.env</code> cmd</button>
-    </div>
-
-    <div class="tagbar" id="tagbar" hidden></div>
-
-    <section class="table-wrap">
-      <table class="tbl">
-        <thead><tr><th>Name</th><th>Value</th><th class="ta-r">Actions</th></tr></thead>
-        <tbody id="rows"></tbody>
-      </table>
-      <div class="empty" id="empty" hidden></div>
-    </section>
-
-    <section id="settingsView" hidden>
-      <div class="settings">
-        <div class="set-card">
-          <h3>Security</h3>
-          <div class="set-row">
-            <div><div class="set-label">Security level</div>
-              <div class="set-help">Quick presets — pick one, or fine-tune below.</div></div>
-            <div class="seg" id="seg-level">
-              <button data-v="relaxed">Relaxed</button>
-              <button data-v="balanced">Balanced</button>
-              <button data-v="strict">Strict</button>
-            </div>
-          </div>
-          <div class="set-row">
-            <div><div class="set-label">Storage mode</div>
-              <div class="set-help">Where decrypted values live between reads.</div></div>
-            <div class="seg" id="seg-cache">
-              <button data-v="none">Decrypt on demand</button>
-              <button data-v="keychain">Keychain cache</button>
-            </div>
-          </div>
-          <div class="set-row" id="row-autolock">
-            <div><div class="set-label">Auto-lock</div>
-              <div class="set-help">Purge the cache after N idle minutes (0 = off).</div></div>
-            <input type="number" min="0" id="set-autolock" class="set-num">
-          </div>
-          <div class="set-row">
-            <div><div class="set-label">Access log</div>
-              <div class="set-help">Record reads &amp; writes — names only, never values.</div></div>
-            <label class="switch"><input type="checkbox" id="set-log"><span></span></label>
-          </div>
-          <div class="set-row">
-            <div><div class="set-label">Require Touch ID to reveal</div>
-              <div class="set-help">Prompt for Touch ID / password before showing or copying a value (native app).</div></div>
-            <label class="switch"><input type="checkbox" id="set-touchid"><span></span></label>
-          </div>
-          <div class="set-row">
-            <div><div class="set-label">Auto-relock after</div>
-              <div class="set-help">Re-prompt for Touch ID / 2FA once a session is idle this long.</div></div>
-            <div><input type="number" min="1" id="set-relock" class="set-num"> <span class="set-help">min</span></div>
-          </div>
-          <div class="set-row">
-            <div><div class="set-label">Lock now</div>
-              <div class="set-help">Purge any cached plaintext from the Keychain.</div></div>
-            <button class="btn" id="set-lock">Lock</button>
-          </div>
-        </div>
-
-        <div class="set-card">
-          <h3>Two-factor (authenticator app) <span class="set-help" id="totp-state"></span></h3>
-          <div id="totp-off">
-            <div class="set-help" style="padding:8px 2px">
-              Require a 6-digit code from Authy, Google Authenticator, or 1Password
-              before revealing or copying a value.</div>
-            <button class="btn primary" id="totp-start">Enable 2FA</button>
-          </div>
-          <div id="totp-setup" hidden>
-            <div class="set-help" style="padding:6px 2px">1. Add this key to your authenticator (or scan the URI):</div>
-            <div class="set-kv"><span>Setup key</span><code id="totp-secret"></code>
-              <button class="btn sm" id="totp-copysecret">Copy</button></div>
-            <div class="set-kv"><span>otpauth URI</span><code id="totp-uri"></code>
-              <button class="btn sm" id="totp-copyuri">Copy</button></div>
-            <div class="set-help" style="padding:6px 2px">2. Enter the current 6-digit code to confirm:</div>
-            <div class="set-add">
-              <input id="totp-confirm" inputmode="numeric" maxlength="6" placeholder="000000">
-              <button class="btn primary" id="totp-enable">Confirm &amp; enable</button>
-              <button class="btn" id="totp-cancel">Cancel</button>
-            </div>
-          </div>
-          <div id="totp-on" hidden>
-            <div class="set-help" style="padding:8px 2px">✓ 2FA is on. Reveals require a code after the session locks.</div>
-            <button class="btn danger" id="totp-disable">Disable 2FA</button>
-          </div>
-        </div>
-
-        <div class="set-card">
-          <h3>Vault key encryption <span class="set-help" id="keyprot-state"></span></h3>
-          <div id="keyprot-off">
-            <div class="set-help" style="padding:8px 2px">
-              Encrypt your age private key at rest with a passphrase — a stolen key file
-              is then useless. You'll unlock once per session (CLI or app).</div>
-            <div class="set-add">
-              <input id="keyprot-pass" type="password" placeholder="New passphrase (min 6)">
-              <button class="btn primary" id="keyprot-enable">Encrypt key</button>
-            </div>
-          </div>
-          <div id="keyprot-on" hidden>
-            <div class="set-help" style="padding:8px 2px">✓ Vault key is passphrase-encrypted.
-              ⚠ There is no recovery if you forget the passphrase.</div>
-            <div class="set-add">
-              <input id="keyprot-disable-pass" type="password" placeholder="Passphrase to confirm">
-              <button class="btn danger" id="keyprot-disable">Remove protection</button>
-            </div>
-          </div>
-        </div>
-
-        <div class="set-card">
-          <h3>Your identity</h3>
-          <div class="set-kv"><span>Public key</span><code id="set-pub"></code>
-            <button class="btn sm" id="set-copypub">Copy</button></div>
-          <div class="set-kv"><span>Identity file</span><code id="set-identity"></code></div>
-          <div class="set-kv"><span>Vault directory</span><code id="set-vault"></code></div>
-          <div class="set-kv"><span>Access log</span><code id="set-logpath"></code></div>
-        </div>
-
-        <div class="set-card">
-          <h3>Team <span class="set-help" id="set-memcount"></span></h3>
-          <div id="set-members"></div>
-          <div class="set-add">
-            <input id="set-alias" placeholder="alias" autocomplete="off">
-            <input id="set-newkey" placeholder="age1… teammate public key" autocomplete="off">
-            <button class="btn primary" id="set-addmember">Add</button>
-          </div>
-          <div class="set-help">Adding a member re-encrypts the vault for everyone.</div>
-        </div>
-
-        <div class="set-card">
-          <h3>About</h3>
-          <div class="set-kv"><span>Version</span><code id="set-version"></code></div>
-          <div class="set-kv"><span>Repository</span><code>github.com/jackofshadowz/envkeep</code></div>
-        </div>
-      </div>
-    </section>
-  </main>
+  <main class="main" id="main"></main>
 </div>
 
-<!-- new / edit secret -->
-<div class="overlay" id="modal" hidden>
-  <div class="dialog">
-    <h2 id="modalTitle">New secret</h2>
-    <label>Project / folder</label>
-    <input id="m_folder" list="folderlist" placeholder="my-app  (optional)" autocomplete="off">
-    <datalist id="folderlist"></datalist>
-    <label>Name</label>
-    <input id="m_name" placeholder="OPENAI_API_KEY" autocomplete="off">
-    <label>Value</label>
-    <textarea id="m_value" placeholder="sk-..." autocomplete="off" spellcheck="false"></textarea>
-    <div class="hint" id="m_value_shape"></div>
-    <label>Notes <span class="muted">(optional — never injected into env)</span></label>
-    <textarea id="m_notes" placeholder="rotate quarterly; owned by #payments"
-      autocomplete="off" spellcheck="false" style="min-height:54px"></textarea>
-    <label>Extra fields <span class="muted">(optional — one KEY=VALUE per line)</span></label>
-    <textarea id="m_fields" placeholder="USERNAME=ops@acme.io&#10;URL=https://dash.stripe.com"
-      autocomplete="off" spellcheck="false" style="min-height:54px"></textarea>
-    <label>Tags <span class="muted">(optional — space or comma separated)</span></label>
-    <input id="m_tags" placeholder="prod  db  payments" autocomplete="off" spellcheck="false">
-    <div class="hint">Saving encrypts the vault for every member and (if it is a git repo)
-      commits &amp; pushes automatically.</div>
-    <div class="dialog-actions">
-      <button class="btn ghost" id="m_cancel">Cancel</button>
-      <button class="btn primary" id="m_save">Save secret</button>
-    </div>
-  </div>
+<div class="gate" id="gate" hidden>
+  <form id="gateForm" autocomplete="off">
+    <div class="seal"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></div>
+    <h1>The vault is locked</h1>
+    <p>Enter the passphrase for your vault key. It stays unlocked for <span id="gateMins">15</span> minutes.</p>
+    <label class="sr" for="gatePass">Passphrase</label>
+    <input class="field" id="gatePass" type="password" placeholder="Passphrase" autocomplete="current-password">
+    <button class="btn primary" id="gateBtn">Unlock</button>
+    <div class="err" id="gateErr" role="alert"></div>
+  </form>
 </div>
 
-<!-- confirm delete -->
-<div class="overlay" id="confirm" hidden>
-  <div class="dialog sm">
-    <h2>Delete secret?</h2>
-    <p class="muted" id="confirmText"></p>
-    <div class="dialog-actions">
-      <button class="btn ghost" id="c_cancel">Cancel</button>
-      <button class="btn danger" id="c_ok">Delete</button>
-    </div>
-  </div>
-</div>
-
-<!-- passphrase unlock screen (key-protected vaults) -->
-<div class="overlay" id="keyUnlock" hidden>
-  <div class="dialog">
-    <h2>🔐 Vault locked</h2>
-    <p class="muted">Enter your passphrase to unlock the vault key for this session.</p>
-    <input id="keypass" type="password" placeholder="Passphrase"
-      autocomplete="current-password" style="margin-top:16px">
-    <div class="dialog-actions">
-      <button class="btn primary" id="keyunlock-ok" style="width:100%;justify-content:center">Unlock</button>
-    </div>
-  </div>
-</div>
-
-<!-- 2FA unlock prompt -->
-<div class="overlay" id="unlockModal" hidden>
-  <div class="dialog sm">
-    <h2>🔒 Locked</h2>
-    <p class="muted">Enter your 6-digit authenticator code to unlock.</p>
-    <input id="unlock-code" inputmode="numeric" maxlength="6" placeholder="000000"
-      autocomplete="one-time-code" style="margin-top:14px;text-align:center;
-      font-size:22px;letter-spacing:6px">
-    <div class="dialog-actions">
-      <button class="btn ghost" id="unlock-cancel">Cancel</button>
-      <button class="btn primary" id="unlock-ok">Unlock</button>
-    </div>
-  </div>
-</div>
-
-<!-- command palette -->
-<div class="overlay cmdk" id="palette" hidden>
-  <div class="panel">
-    <input id="pq" placeholder="Type a command, project, or secret..." autocomplete="off" spellcheck="false">
-    <div class="results" id="presults"></div>
-  </div>
-</div>
-
-<div class="toast" id="toast"></div>
+<div id="overlay"></div>
+<div class="toast" id="toast" role="status"></div>
 
 <script>
+"use strict";
 const TOKEN="__TOKEN__";
-const H={'X-Auth':TOKEN,'Content-Type':'application/json'};
+const NATIVE=!!(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.copyText);
+const HIDE_AFTER=60;                       // seconds a revealed value stays on screen
 const $=s=>document.querySelector(s);
 
-const ICON={
-  eye:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></svg>',
-  eyeoff:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.7 5.1A10.6 10.6 0 0 1 12 5c6.5 0 10 7 10 7a18 18 0 0 1-2.4 3.3M6.6 6.6A18 18 0 0 0 2 12s3.5 7 10 7a10.6 10.6 0 0 0 4.5-1M3 3l18 18"/></svg>',
-  copy:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>',
-  term:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>',
-  trash:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>',
-  edit:'<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>',
+/* ---------- tiny DOM helper: text is always text, never markup ---------- */
+function h(tag,props,...kids){
+  const e=document.createElement(tag);
+  for(const k in (props||{})){const v=props[k];
+    if(v==null||v===false)continue;
+    if(k==='class')e.className=v;
+    else if(k==='html')e.innerHTML=v;               // only ever static icon markup
+    else if(k.startsWith('on'))e.addEventListener(k.slice(2),v);
+    else if(k in e&&k!=='list')e[k]=v;
+    else e.setAttribute(k,v===true?'':v);}
+  for(const kid of kids.flat()){if(kid==null||kid===false)continue;
+    e.append(kid.nodeType?kid:document.createTextNode(String(kid)));}
+  return e;
+}
+const svg=(d,size)=>'<svg width="'+(size||15)+'" height="'+(size||15)+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'+d+'</svg>';
+const I={
+  all:svg('<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/>'),
+  folder:svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
+  tag:svg('<path d="M3 12V4h8l10 10-8 8z"/><circle cx="7.5" cy="8.5" r="1"/>'),
+  clock:svg('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
+  gear:svg('<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/>'),
+  lock:svg('<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>'),
+  search:svg('<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>'),
+  plus:svg('<path d="M12 5v14M5 12h14"/>'),
+  eye:svg('<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>'),
+  eyeoff:svg('<path d="M10.7 5.1A10.6 10.6 0 0 1 12 5c6.5 0 10 7 10 7a18 18 0 0 1-2.4 3.3M6.6 6.6A18 18 0 0 0 2 12s3.5 7 10 7a10.6 10.6 0 0 0 4.5-1M3 3l18 18"/>'),
+  copy:svg('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>'),
+  edit:svg('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>'),
+  trash:svg('<path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>'),
+  x:svg('<path d="M6 6l12 12M18 6 6 18"/>'),
+  back:svg('<path d="m15 18-6-6 6-6"/>'),
+  ok:svg('<path d="m5 12 5 5 9-10"/>'),
+  bad:svg('<circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5v.5"/>'),
+  note:svg('<path d="M5 4h14v16H5zM9 9h6M9 13h6"/>',13),
+  rows:svg('<path d="M4 7h16M4 12h16M4 17h10"/>',13),
 };
 
-let SECRETS=[];        // full paths
-let TAGS={};           // full path -> [tag, ...]
-let activeTags=new Set(); // tag filter — a secret must carry ALL selected tags
-let MEMBERS=[];
-let current=null;      // selected folder, null = all
-let search="";
-let TOUCHID=false;     // require biometric before revealing (native app only)
-let UNLOCK_MIN=15;     // auto-relock window (minutes)
-let bioUntil=0;        // Touch ID session valid until (client ms)
-let GATE_ON=false;     // any protection enabled (passphrase / 2FA / Touch ID)
-async function requireAuth(reason){
-  const mh=window.webkit&&window.webkit.messageHandlers;
-  if(!TOUCHID||!(mh&&mh.auth))return true;   // off, or running in a plain browser
-  if(Date.now()<bioUntil)return true;        // still inside the unlocked window
-  try{const ok=!!(await mh.auth.postMessage(reason||'reveal a secret'));
-    if(ok)bioUntil=Date.now()+UNLOCK_MIN*60000;return ok;}
-  catch(e){return false;}
-}
-// reveal with the server-side 2FA gate (prompts for a code when locked)
-async function apiReveal(full){
-  try{return await api('/api/reveal?name='+encodeURIComponent(full));}
-  catch(e){
-    if((e.message||'').includes('locked')){
-      if(await unlockFlow())return await api('/api/reveal?name='+encodeURIComponent(full));
-      throw new Error('locked');
-    }
-    throw e;
-  }
-}
-let _codeResolve=null;
-function promptCode(title,help,okLabel){
-  $('#unlockModal').querySelector('h2').textContent=title;
-  $('#unlockModal').querySelector('p').textContent=help;
-  $('#unlock-ok').textContent=okLabel||'Unlock';
-  return new Promise(res=>{_codeResolve=res;$('#unlock-code').value='';
-    $('#unlockModal').hidden=false;setTimeout(()=>$('#unlock-code').focus(),30);});
-}
-function resolveCode(v){$('#unlockModal').hidden=true;
-  const r=_codeResolve;_codeResolve=null;if(r)r(v);}
-async function unlockFlow(){
-  const code=await promptCode('Locked','Enter your 6-digit authenticator code to unlock.','Unlock');
-  if(code==null)return false;
-  try{await api('/api/totp/unlock',{method:'POST',body:JSON.stringify({code})});return true;}
-  catch(e){toast(e.message);return false;}
-}
-const revealed={};     // full -> value (cached after reveal)
+/* ---------- state ---------- */
+const S={
+  view:'secrets',          // secrets | activity | settings
+  project:null,            // null = all projects, '' = no project
+  tags:new Set(),          // a secret must carry all of these
+  q:'',
+  sel:null,                // selected secret (full name)
+  mode:'view',             // view | edit | new
+  data:null,               // /api/list
+  open:{},                 // name -> {d:reveal payload, value:bool, fields:{k:bool}, until:ms, timer}
+  settings:null, log:null, totpSetup:null,
+};
+let bioUntil=0;
 
-async function api(path,opts={}){
-  opts.headers=H;
-  const r=await fetch(path,opts);
-  const j=await r.json();
+/* ---------- theme ---------- */
+function applyTheme(){
+  const forced=new URLSearchParams(location.search).get('theme');
+  const pref=forced||localStorage.getItem('envkeep-theme')||'auto';
+  const dark=pref==='dark'||(pref==='auto'&&matchMedia('(prefers-color-scheme:dark)').matches);
+  document.documentElement.dataset.theme=dark?'dark':'light';
+}
+matchMedia('(prefers-color-scheme:dark)').addEventListener('change',applyTheme);
+applyTheme();
+if(NATIVE)document.documentElement.style.setProperty('--chrome','28px');
+
+/* ---------- server ---------- */
+async function api(path,body){
+  const opts={headers:{'X-Auth':TOKEN,'Content-Type':'application/json'}};
+  if(body!==undefined){opts.method='POST';opts.body=JSON.stringify(body);}
+  let r,j;
+  try{r=await fetch(path,opts);j=await r.json();}
+  catch(e){throw new Error('Envkeep stopped responding. Reopen the app, or rerun `envkeep gui`.');}
   if(!r.ok){
-    if(j.error==='key_locked')showKeyUnlock();
-    throw new Error(j.error||'request failed');
+    if(j.error==='key_locked'){showGate();}
+    const err=new Error(j.error==='key_locked'?'The vault is locked':(j.error||'Request failed'));
+    err.code=j.error;throw err;
   }
   return j;
 }
-function showKeyUnlock(){if($('#keyUnlock').hidden){$('#keyUnlock').hidden=false;
-  setTimeout(()=>$('#keypass').focus(),30);}}
-async function boot(){
-  try{const st=await api('/api/status');
-    if(st.key_locked){showKeyUnlock();return;}}catch(e){}
-  load();
+function toast(msg,kind,code){
+  const t=$('#toast');t.className='toast show'+(kind?' '+kind:'');
+  t.replaceChildren(h('span',{html:kind==='bad'||kind==='warn'?I.bad:I.ok}),
+    h('span',null,msg,code?[' ',h('code',null,code)]:null));
+  clearTimeout(toast.t);toast.t=setTimeout(()=>t.classList.remove('show'),kind?5200:2200);
 }
-async function submitKeyUnlock(){
-  try{await api('/api/unlock-key',{method:'POST',
-    body:JSON.stringify({passphrase:$('#keypass').value})});
-    $('#keypass').value='';$('#keyUnlock').hidden=true;boot();
-  }catch(e){toast(e.message==='key_locked'?'wrong passphrase':e.message);}
-}
-function folderOf(full){const i=full.lastIndexOf('/');return i>=0?full.slice(0,i):'';}
-function keyOf(full){const i=full.lastIndexOf('/');return i>=0?full.slice(i+1):full;}
-function envName(full){return keyOf(full).toUpperCase().replace(/[^A-Z0-9]/g,'_');}
-// What a coding agent should run: assign the secret to an env var, on demand.
-function getCmd(full){return 'export '+envName(full)+'="$(envkeep get '+full+')"';}
+const fail=e=>{if(e&&e.code!=='key_locked'&&e.message!=='cancelled')toast(e.message,'bad');};
 
-function toast(msg,cmd){
-  const t=$('#toast');
-  t.innerHTML='<span class="ok">&check;</span>'+msg+(cmd?(' <code>'+cmd+'</code>'):'');
-  t.classList.add('show');
-  clearTimeout(toast._t);toast._t=setTimeout(()=>t.classList.remove('show'),2100);
-}
-async function writeClip(text,label,cmd,sensitive){
-  const mh=window.webkit&&window.webkit.messageHandlers;
-  if(mh&&sensitive&&mh.copySecret){
-    mh.copySecret.postMessage(text);return toast(label+' (clears in 45s)',cmd);}
-  if(mh&&mh.copyText){
-    mh.copyText.postMessage(text);return toast(label,cmd);}
+async function copy(text,label,secret){
+  const mh=NATIVE&&window.webkit.messageHandlers;
+  if(mh&&secret&&mh.copySecret){mh.copySecret.postMessage(text);return toast(label+' — the clipboard clears in 45 seconds');}
+  if(mh){mh.copyText.postMessage(text);return toast(label);}
   let ok=false;
-  try{if(navigator.clipboard&&navigator.clipboard.writeText){
-    await navigator.clipboard.writeText(text);ok=true;}}catch(e){}
-  if(!ok){const ta=document.createElement('textarea');ta.value=text;
-    ta.style.position='fixed';ta.style.opacity='0';document.body.appendChild(ta);
-    ta.focus();ta.select();try{ok=document.execCommand('copy');}catch(e){}
-    document.body.removeChild(ta);}
-  toast(ok?label:'Copy failed',cmd);
+  try{await navigator.clipboard.writeText(text);ok=true;}catch(e){}
+  if(!ok){const ta=h('textarea',{value:text,style:'position:fixed;opacity:0'});
+    document.body.append(ta);ta.select();
+    try{ok=document.execCommand('copy');}catch(e){}ta.remove();}
+  ok?toast(label):toast('Could not reach the clipboard','bad');
 }
 
-function el(tag,cls,txt){const e=document.createElement(tag);if(cls)e.className=cls;
-  if(txt!=null)e.textContent=txt;return e;}
-
-function folders(){
-  const m={};for(const f of SECRETS){const fo=folderOf(f);m[fo]=(m[fo]||0)+1;}
-  return m;
+/* ---------- names ---------- */
+const folderOf=n=>{const i=n.lastIndexOf('/');return i>=0?n.slice(0,i):'';};
+const keyOf=n=>{const i=n.lastIndexOf('/');return i>=0?n.slice(i+1):n;};
+const envName=n=>keyOf(n).toUpperCase().replace(/[^A-Z0-9]/g,'_');
+const shq=s=>/^[A-Za-z0-9_\/.:@-]+$/.test(s)?s:"'"+s.replace(/'/g,"'\\''")+"'";
+const getCmd=n=>'envkeep get '+shq(n);
+const exportCmd=n=>'export '+envName(n)+'="$('+getCmd(n)+')"';
+const plural=(n,w)=>n+' '+w+(n===1?'':'s');
+const names=()=>S.data?S.data.secrets:[];
+const tagsOf=n=>(S.data&&S.data.tags[n])||[];
+const metaOf=n=>(S.data&&S.data.meta&&S.data.meta[n])||{fields:[],notes:''};
+function projects(){const m={};for(const n of names()){const f=folderOf(n);m[f]=(m[f]||0)+1;}return m;}
+function allTags(){const m={};for(const n of names())for(const t of tagsOf(n))m[t]=(m[t]||0)+1;return m;}
+function visible(){
+  const q=S.q.toLowerCase();
+  return names().filter(n=>
+    (S.project==null||folderOf(n)===S.project)
+    &&[...S.tags].every(t=>tagsOf(n).includes(t))
+    &&(!q||n.toLowerCase().includes(q)||tagsOf(n).some(t=>t.includes(q))
+       ||metaOf(n).fields.some(f=>f.toLowerCase().includes(q))));
 }
 
-function renderNav(){
-  const nav=$('#nav');nav.innerHTML='';
-  const counts=folders();
-  const mk=(name,label,count,isAll)=>{
-    const b=el('button','nav-item'+((current===name)?' active':''));
-    b.appendChild(el('span','dot'));
-    const nm=el('span','nm',label);if(isAll)nm.style.fontFamily='var(--sans)';
-    b.appendChild(nm);
-    b.appendChild(el('span','badge',String(count)));
-    b.onclick=()=>{current=name;render();renderNav();};
-    return b;
-  };
-  nav.appendChild((()=>{const b=mk(null,'All secrets',SECRETS.length,true);
-    b.querySelector('.nm').style.fontWeight='600';return b;})());
-  const named=Object.keys(counts).filter(f=>f!=='').sort();
-  if(named.length){nav.appendChild(el('div','nav-label','Projects'));
-    for(const f of named)nav.appendChild(mk(f,f,counts[f]));}
-  if(counts['']!=null){nav.appendChild(el('div','nav-label','Other'));
-    nav.appendChild(mk('','ungrouped',counts['']));}
+/* ---------- gates: Touch ID (native), 2FA code (server), passphrase (lock screen) ---------- */
+async function touch(reason){
+  const mh=NATIVE&&window.webkit.messageHandlers;
+  if(!S.data||!S.data.touchid||!(mh&&mh.auth))return true;
+  if(Date.now()<bioUntil)return true;
+  try{const ok=!!(await mh.auth.postMessage(reason));
+    if(ok)bioUntil=Date.now()+(S.data.unlock_minutes||15)*60000;return ok;}
+  catch(e){return false;}
 }
-
-function setView(v){
-  const settings=v==='settings';
-  $('#settingsView').hidden=!settings;
-  $('.table-wrap').hidden=settings;
-  $('.search').style.display=settings?'none':'';
-  $('#cmdkBtn').style.display=settings?'none':'';
-  $('#newBtn').style.display=settings?'none':'';
-  if(settings){$('#folderbar').hidden=true;$('#viewTitle').textContent='Settings';
-    $('#viewCount').textContent='';}
-}
-function render(){
-  setView('secrets');
-  // title + folderbar
-  $('#viewTitle').textContent=current==null?'All secrets':(current===''?'Ungrouped':current);
-  const fb=$('#folderbar');
-  if(current){fb.hidden=false;$('#fbName').textContent=current;
-    $('#copyEnv').onclick=()=>writeClip('envkeep env '+current,'Copied command','envkeep env '+current);
-    $('#copyDotenv').onclick=()=>writeClip('envkeep env '+current+' --dotenv','Copied command','envkeep env '+current+' --dotenv');
-  } else fb.hidden=true;
-  renderTagbar();
-
-  let rows=SECRETS.slice();
-  if(current!=null)rows=rows.filter(f=>folderOf(f)===current);
-  if(activeTags.size)rows=rows.filter(f=>{
-    const t=new Set(TAGS[f]||[]);return [...activeTags].every(x=>t.has(x));});
-  if(search)rows=rows.filter(f=>
-    f.toLowerCase().includes(search)||(TAGS[f]||[]).some(t=>t.includes(search)));
-  rows.sort();
-  $('#viewCount').textContent=rows.length?(rows.length+(rows.length===1?' secret':' secrets')):'';
-
-  const tb=$('#rows');tb.innerHTML='';
-  const empty=$('#empty');
-  if(!rows.length){empty.hidden=false;
-    empty.innerHTML=SECRETS.length
-      ?'<div class="big">No matches</div>Try a different search or project.'
-      :'<div class="big">No secrets yet</div>Click <b>New secret</b> to add your first one.';
-    return;}
-  empty.hidden=true;
-
-  rows.forEach((full,i)=>{
-    const tr=el('tr');tr.style.animationDelay=(i*22)+'ms';
-
-    const tdName=el('td');
-    tdName.appendChild(el('div','key',keyOf(full)));
-    if(current==null&&folderOf(full))tdName.appendChild(el('span','tag',folderOf(full)));
-    const tgs=TAGS[full]||[];
-    if(tgs.length){
-      const box=el('div','ttags');
-      tgs.forEach(t=>{const c=el('span','ttag',t);
-        c.title='Filter by #'+t;
-        c.onclick=()=>{activeTags.has(t)?activeTags.delete(t):activeTags.add(t);render();};
-        box.appendChild(c);});
-      tdName.appendChild(box);
-    }
-    tr.appendChild(tdName);
-
-    const tdVal=el('td');
-    const wrap=el('div','val');
-    const code=el('code');
-    const eye=el('button','iconbtn');eye.title='Reveal / hide';
-    const paint=()=>{                       // update this row only — no full re-render
-      const shown=revealed[full]!=null;
-      wrap.classList.toggle('shown',shown);
-      code.textContent=shown?revealed[full]:'••••••••••••';
-      eye.innerHTML=shown?ICON.eyeoff:ICON.eye;
-    };
-    paint();
-    eye.onclick=async()=>{
-      if(revealed[full]!=null){delete revealed[full];paint();return;}
-      if(!await requireAuth('reveal '+keyOf(full))){toast('Authentication required');return;}
-      try{const j=await apiReveal(full);
-        revealed[full]=j.value;paint();}catch(e){toast(e.message);}
-    };
-    wrap.appendChild(eye);wrap.appendChild(code);
-    tdVal.appendChild(wrap);
-    tr.appendChild(tdVal);
-
-    const tdAct=el('td','ta-r');
-    const acts=el('div','row-actions');
-    const bCmd=el('button','iconbtn');bCmd.title='Copy command — '+getCmd(full);
-    bCmd.innerHTML=ICON.term;
-    bCmd.onclick=()=>writeClip(getCmd(full),'Copied command for '+keyOf(full),getCmd(full));
-    const bCopy=el('button','iconbtn');bCopy.title='Copy value';bCopy.innerHTML=ICON.copy;
-    bCopy.onclick=async()=>{
-      if(!await requireAuth('copy '+keyOf(full))){toast('Authentication required');return;}
-      try{const j=await apiReveal(full);
-      writeClip(j.value,'Copied value of '+keyOf(full),null,true);}catch(e){toast(e.message);}};
-    const bEdit=el('button','iconbtn');bEdit.title='Edit value';bEdit.innerHTML=ICON.edit;
-    bEdit.onclick=()=>openModal(full);
-    const bDel=el('button','iconbtn danger');bDel.title='Delete';bDel.innerHTML=ICON.trash;
-    bDel.onclick=()=>askDelete(full);
-    acts.appendChild(bCmd);acts.appendChild(bCopy);acts.appendChild(bEdit);acts.appendChild(bDel);
-    tdAct.appendChild(acts);
-    tr.appendChild(tdAct);
-
-    tb.appendChild(tr);
-  });
-}
-
-function renderTagbar(){
-  const bar=$('#tagbar');bar.innerHTML='';
-  // count tags across whatever the folder filter has already narrowed to
-  const scope=SECRETS.filter(f=>current==null||folderOf(f)===current);
-  const counts={};
-  scope.forEach(f=>(TAGS[f]||[]).forEach(t=>{counts[t]=(counts[t]||0)+1;}));
-  const all=Object.keys(counts).sort();
-  if(!all.length&&!activeTags.size){bar.hidden=true;return;}
-  bar.hidden=false;
-  bar.appendChild(el('span','tb-lbl','Tags'));
-  all.forEach(t=>{
-    const chip=el('button','chip'+(activeTags.has(t)?' on':''));
-    chip.appendChild(el('span',null,'#'+t));
-    chip.appendChild(el('span','ct',String(counts[t])));
-    chip.onclick=()=>{activeTags.has(t)?activeTags.delete(t):activeTags.add(t);render();};
-    bar.appendChild(chip);
-  });
-  if(activeTags.size){
-    const clr=el('button','tb-clear','Clear filter');
-    clr.onclick=()=>{activeTags.clear();render();};
-    bar.appendChild(clr);
+async function fetchSecret(name,reason){
+  if(!await touch(reason+' '+keyOf(name)))throw new Error('Touch ID is required to '+reason+' a value');
+  const url='/api/reveal?name='+encodeURIComponent(name);
+  try{return await api(url);}
+  catch(e){
+    if(e.code!=='locked')throw e;
+    const code=await askCode('Enter your authenticator code','Values stay locked until you enter the 6-digit code from your authenticator app.','Unlock');
+    if(code==null)throw new Error('cancelled');
+    await api('/api/totp/unlock',{code});
+    return await api(url);
   }
 }
+async function opened(name,reason){            // reveal payload, fetched once per window
+  let o=S.open[name];
+  if(!o){o=S.open[name]={d:await fetchSecret(name,reason),value:false,fields:{}};}
+  clearTimeout(o.timer);o.until=Date.now()+HIDE_AFTER*1000;
+  o.timer=setTimeout(()=>{delete S.open[name];if(S.sel===name&&S.mode==='view')renderDetail();},HIDE_AFTER*1000);
+  return o;
+}
+function forget(name){const o=S.open[name];if(o){clearTimeout(o.timer);delete S.open[name];}}
+function forgetAll(){Object.keys(S.open).forEach(forget);}
 
-// ---- modal (new + edit) ----
-let editing=null;   // full path when editing an existing secret, else null
-async function openModal(edit){
-  editing=edit||null;
-  const dl=$('#folderlist');dl.innerHTML='';
-  Object.keys(folders()).filter(f=>f!=='').sort().forEach(f=>{
-    const o=document.createElement('option');o.value=f;dl.appendChild(o);});
-  const fF=$('#m_folder'),fN=$('#m_name'),fV=$('#m_value'),fNo=$('#m_notes'),fFi=$('#m_fields'),fT=$('#m_tags');
-  fNo.value='';fFi.value='';fT.value='';
-  if(editing){
-    $('#modalTitle').textContent='Edit secret';
-    $('#m_save').textContent='Update secret';
-    fF.value=folderOf(editing);fN.value=keyOf(editing);
-    fF.disabled=true;fN.disabled=true;            // identity locked while editing
-    fV.value='';fV.placeholder='Enter a new value...';
-    $('#modal').hidden=false;
-    try{const j=await apiReveal(editing);fV.value=j.value;
-      fNo.value=j.notes||'';fFi.value=fieldsToText(j.fields);
-      fT.value=(j.tags||[]).join(' ');valueShape();}catch(e){}
-    setTimeout(()=>fV.focus(),30);
-  } else {
-    $('#modalTitle').textContent='New secret';
-    $('#m_save').textContent='Save secret';
-    fF.disabled=false;fN.disabled=false;
-    fF.value=(current&&current!=='')?current:'';fN.value='';fV.value='';fV.placeholder='sk-...';
-    $('#modal').hidden=false;setTimeout(()=>fN.focus(),30);
+function showGate(){
+  $('#app').hidden=true;$('#gate').hidden=false;closeOverlay();forgetAll();
+  $('#gateErr').textContent='';setTimeout(()=>$('#gatePass').focus(),30);
+}
+$('#gateForm').addEventListener('submit',async e=>{
+  e.preventDefault();const btn=$('#gateBtn');btn.disabled=true;btn.textContent='Unlocking…';
+  try{await api('/api/unlock-key',{passphrase:$('#gatePass').value});
+    $('#gatePass').value='';$('#gate').hidden=true;await boot();}
+  catch(err){$('#gateErr').textContent=err.message==='wrong passphrase'
+    ?'That passphrase did not open the key. Try again.':err.message;$('#gatePass').select();}
+  btn.disabled=false;btn.textContent='Unlock';
+});
+
+/* ---------- overlays ---------- */
+let overlayDone=null;
+function closeOverlay(v){const d=overlayDone;overlayDone=null;$('#overlay').replaceChildren();if(d)d(v);}
+function overlay(node,cls){
+  closeOverlay();
+  const veil=h('div',{class:'veil '+(cls||''),onmousedown:e=>{if(e.target===veil)closeOverlay();}},node);
+  $('#overlay').append(veil);
+  return new Promise(res=>{overlayDone=res;});
+}
+function confirmBox(title,body,action,danger){
+  const ok=h('button',{class:'btn '+(danger?'danger':'primary'),onclick:()=>closeOverlay(true)},action);
+  const p=overlay(h('div',{class:'dialog',role:'alertdialog','aria-label':title},
+    h('h2',null,title),h('p',null,body),
+    h('div',{class:'dialog-actions'},h('button',{class:'btn quiet',onclick:()=>closeOverlay()},'Cancel'),ok)));
+  ok.focus();return p.then(v=>v===true);
+}
+function askCode(title,body,action){
+  const inp=h('input',{class:'field code',inputMode:'numeric',maxLength:6,placeholder:'000000',
+    autocomplete:'one-time-code','aria-label':'6-digit code'});
+  const go=()=>{const v=inp.value.trim();if(v)closeOverlay(v);};
+  inp.addEventListener('keydown',e=>{if(e.key==='Enter')go();});
+  const p=overlay(h('div',{class:'dialog',role:'dialog','aria-label':title},
+    h('h2',null,title),h('p',null,body),inp,
+    h('div',{class:'dialog-actions'},h('button',{class:'btn quiet',onclick:()=>closeOverlay()},'Cancel'),
+      h('button',{class:'btn primary',onclick:go},action))));
+  inp.focus();return p.then(v=>v==null?null:v);
+}
+
+/* ---------- routing: the hash is the state worth keeping across a reload ---------- */
+function writeHash(){
+  const p=new URLSearchParams();
+  if(S.view==='secrets'){
+    if(S.project!=null)p.set('p',S.project);
+    if(S.tags.size)p.set('t',[...S.tags].join(','));
+    if(S.sel)p.set('s',S.sel);
+  }
+  const hsh='#'+S.view+(p.toString()?'?'+p:'');
+  if(location.hash!==hsh)history.replaceState(null,'',location.pathname+location.search+hsh);
+}
+function readHash(){
+  const m=location.hash.slice(1).split('?');
+  S.view=['secrets','activity','settings'].includes(m[0])?m[0]:'secrets';
+  const p=new URLSearchParams(m[1]||'');
+  S.project=p.has('p')?p.get('p'):null;
+  S.tags=new Set((p.get('t')||'').split(',').filter(Boolean));
+  S.sel=p.get('s')||null;
+}
+window.addEventListener('hashchange',()=>{readHash();S.mode='view';render();});
+function go(view,patch){S.view=view;S.mode='view';Object.assign(S,patch||{});render();}
+
+/* ---------- sidebar ---------- */
+function navItem(icon,label,count,current,onclick){
+  return h('button',{class:'nav-item','aria-current':current?'true':null,onclick},
+    h('span',{html:icon}),h('span',{class:'nm'},label),count!=null?h('span',{class:'ct'},count):null);
+}
+function renderSidebar(){
+  const inSecrets=S.view==='secrets';
+  const nav=$('#nav');nav.replaceChildren(
+    navItem(I.all,'All secrets',names().length,inSecrets&&S.project==null&&!S.tags.size,
+      ()=>go('secrets',{project:null,tags:new Set(),sel:null})));
+  const pr=projects(),named=Object.keys(pr).filter(Boolean).sort();
+  if(named.length||pr['']!=null){
+    nav.append(h('h2',null,'Projects'));
+    for(const f of named)nav.append(navItem(I.folder,f,pr[f],inSecrets&&S.project===f,
+      ()=>go('secrets',{project:f,sel:null})));
+    if(pr['']!=null&&named.length)nav.append(navItem(I.folder,'No project',pr[''],inSecrets&&S.project==='',
+      ()=>go('secrets',{project:'',sel:null})));
+  }
+  const tg=allTags(),tnames=Object.keys(tg).sort();
+  if(tnames.length){
+    nav.append(h('h2',null,'Tags'));
+    for(const t of tnames)nav.append(navItem(I.tag,t,tg[t],inSecrets&&S.tags.has(t),()=>{
+      const next=new Set(S.tags);next.has(t)?next.delete(t):next.add(t);
+      go('secrets',{tags:next,sel:null});}));
+  }
+  const n=S.data?S.data.members.length:0;
+  $('#sideFoot').replaceChildren(
+    navItem(I.clock,'Activity',null,S.view==='activity',()=>go('activity')),
+    navItem(I.gear,'Settings',null,S.view==='settings',()=>go('settings')),
+    navItem(I.lock,'Lock',null,false,lock),
+    h('div',{class:'who'},n===1?'Only you have access':n+' people have access'));
+}
+
+/* ---------- list pane ---------- */
+function renderList(){
+  const rows=visible().sort((a,b)=>a.localeCompare(b));
+  const search=h('input',{class:'field',id:'search',type:'search',placeholder:'Search names, tags, fields',
+    value:S.q,autocomplete:'off',spellcheck:false,'aria-label':'Search secrets',
+    oninput:e=>{S.q=e.target.value.trim();paintRows();}});
+  const head=h('div',{class:'pane-head'},
+    h('div',{class:'search'},h('span',{html:I.search}),search,S.q?null:h('kbd',null,'/')),
+    h('button',{class:'btn primary',title:'New secret (N)',onclick:()=>startNew()},h('span',{html:I.plus}),'New'));
+  const scope=h('div',{class:'scope',id:'scope'});
+  const body=h('div',{class:'pane-body',id:'rows',role:'listbox','aria-label':'Secrets'});
+  const pane=h('section',{class:'pane list'},head,scope,body);
+  paintRows.rows=rows;
+  return pane;
+}
+function paintRows(){
+  const body=$('#rows'),scope=$('#scope');if(!body)return;
+  const rows=visible().sort((a,b)=>a.localeCompare(b));
+  // scope line: what is being shown, and the one-line way to load it in a shell
+  const bits=[h('b',null,S.project==null?'All secrets':(S.project||'No project')),plural(rows.length,'secret')];
+  scope.replaceChildren(...bits.map((b,i)=>i?h('span',null,b):b));
+  for(const t of S.tags)scope.append(h('button',{class:'chip on',title:'Remove this filter',
+    onclick:()=>{const n=new Set(S.tags);n.delete(t);go('secrets',{tags:n});}},'#'+t,h('span',{html:svg('<path d="M6 6l12 12M18 6 6 18"/>',10)})));
+  if(S.project){
+    const c='envkeep env '+shq(S.project);
+    scope.append(h('span',{class:'grow'}),h('button',{class:'btn sm',title:c,
+      onclick:()=>copy('eval "$('+c+')"','Copied the command that loads '+S.project)},h('span',{html:I.copy}),'Load command'));
+  }
+  body.replaceChildren();
+  if(!rows.length){
+    body.append(names().length
+      ?h('div',{class:'blank'},h('strong',null,'Nothing matches'),'No secret fits this search and filter.',
+          h('div',null,h('button',{class:'btn',onclick:()=>{S.q='';go('secrets',{project:null,tags:new Set()});}},'Show all secrets')))
+      :h('div',{class:'blank'},h('strong',null,'The vault is empty'),
+          'Add a secret here, or pull in the .env files from a project folder with ',
+          h('code',null,'envkeep import ./my-app'),'.',
+          h('div',null,h('button',{class:'btn primary',onclick:()=>startNew()},'Add your first secret'))));
+    return;
+  }
+  let lastGroup=null;
+  for(const n of rows){
+    const f=folderOf(n);
+    if(S.project==null&&f!==lastGroup){lastGroup=f;
+      const count=rows.filter(x=>folderOf(x)===f).length;
+      body.append(h('div',{class:'group'},f||'No project',h('span',{class:'ct'},count)));}
+    const m=metaOf(n),tg=tagsOf(n);
+    const meta=h('div',{class:'meta'});
+    tg.forEach(t=>meta.append(h('span',{class:'chip'+(S.tags.has(t)?' on':'')},'#'+t)));
+    if(m.fields.length)meta.append(h('span',{title:m.fields.join(', '),html:I.rows}),h('span',null,plural(m.fields.length,'field')));
+    if(m.notes)meta.append(h('span',{title:'Has notes',html:I.note}));
+    const row=h('div',{class:'row',role:'option',tabIndex:0,'aria-selected':S.sel===n?'true':'false','data-name':n,
+      onclick:()=>select(n),onkeydown:e=>{if(e.key==='Enter'){e.preventDefault();select(n);}}},
+      h('div',{class:'txt'},h('div',{class:'key'},keyOf(n)),tg.length||m.fields.length||m.notes?meta:null),
+      h('button',{class:'icon quick',title:'Copy value',html:I.copy,
+        onclick:e=>{e.stopPropagation();copyValue(n);}}));
+    body.append(row);
   }
 }
-function fieldsToText(o){return Object.keys(o||{}).map(k=>k+'='+o[k]).join('\n');}
-function parseFields(text){const o={};(text||'').split('\n').forEach(line=>{
-  line=line.trim();if(!line)return;const i=line.indexOf('=');if(i<0)return;
-  const k=line.slice(0,i).trim();if(k)o[k]=line.slice(i+1);});return o;}
-function closeModal(){$('#modal').hidden=true;editing=null;
-  $('#m_value_shape').textContent='';
-  $('#m_folder').disabled=false;$('#m_name').disabled=false;}
-async function saveModal(){
-  const f=$('#m_folder').value.trim().replace(/^\/+|\/+$/g,'');
-  const n=$('#m_name').value.trim();
-  const v=$('#m_value').value;
-  if(!n||v===''){toast('Name and value are required');return;}
-  const full=editing?editing:(f?f+'/'+n:n);
-  const notes=$('#m_notes').value;const fields=parseFields($('#m_fields').value);
-  const tags=$('#m_tags').value.split(/[\s,]+/).filter(Boolean);
-  try{await api('/api/set',{method:'POST',
-      body:JSON.stringify({name:full,value:v,notes:notes,fields:fields,tags:tags})});
-    const wasEditing=!!editing;closeModal();
-    delete revealed[full];
-    toast((wasEditing?'Updated ':'Saved ')+keyOf(full));await load();
-    if(!wasEditing&&f){current=f;render();renderNav();}
-  }catch(e){toast(e.message);}
+function select(n){S.sel=n;S.mode='view';writeHash();
+  document.querySelectorAll('.row').forEach(r=>r.setAttribute('aria-selected',r.dataset.name===n?'true':'false'));
+  $('#main').classList.toggle('has-sel',!!n);renderDetail();}
+async function copyValue(n){
+  try{const o=await opened(n,'copy');copy(o.d.value,'Copied the value of '+keyOf(n),true);
+    if(S.sel===n&&S.mode==='view')renderDetail();}catch(e){fail(e);}
 }
 
-// ---- confirm ----
-let pendingDelete=null;
-function askDelete(full){pendingDelete=full;
-  $('#confirmText').innerHTML='This removes <b>'+full+'</b> for everyone with vault access. '
-    +'Rotate it afterwards if it was ever shared.';
-  $('#confirm').hidden=false;}
-function closeConfirm(){$('#confirm').hidden=true;pendingDelete=null;}
-async function doDelete(){
-  const full=pendingDelete;closeConfirm();if(!full)return;
-  try{await api('/api/delete',{method:'POST',body:JSON.stringify({name:full})});
-    delete revealed[full];toast('Deleted '+keyOf(full));await load();}catch(e){toast(e.message);}
+/* ---------- detail pane ---------- */
+function renderDetail(){
+  const pane=$('#detail');if(!pane)return;
+  if(S.mode==='new'||S.mode==='edit'){pane.replaceChildren(...editForm());return;}
+  const n=S.sel;
+  if(!n||!names().includes(n)){
+    pane.replaceChildren(h('div',{class:'pane-head'}),h('div',{class:'pane-body'},
+      h('div',{class:'blank'},h('strong',null,names().length?'Select a secret':'Nothing here yet'),
+        names().length?'Its value stays hidden until you reveal it.':'Secrets you add show up in the list.')));
+    return;
+  }
+  const o=S.open[n],m=metaOf(n),tg=tagsOf(n),f=folderOf(n);
+  const head=h('div',{class:'pane-head'},
+    h('button',{class:'icon back',title:'Back to the list',html:I.back,onclick:()=>select(null)}),
+    h('span',{class:'grow'}),
+    h('button',{class:'btn',title:'Edit (E)',onclick:()=>startEdit(n)},h('span',{html:I.edit}),'Edit'),
+    h('button',{class:'icon danger',title:'Delete',html:I.trash,onclick:()=>removeSecret(n)}));
+
+  // value strip
+  const shown=!!(o&&o.value);
+  const strip=h('div',{class:'strip'+(shown?' open':'')},
+    h('div',{class:'strip-top'},
+      h('div',{class:'strip-val',id:'stripVal'},shown?o.d.value:'•'.repeat(24)),
+      h('button',{class:'icon',title:shown?'Hide (Space)':'Reveal (Space)',html:shown?I.eyeoff:I.eye,onclick:()=>toggleValue(n)}),
+      h('button',{class:'btn primary sm',title:'Copy value (⌘C)',onclick:()=>copyValue(n)},h('span',{html:I.copy}),'Copy')),
+    o?h('div',{class:'strip-foot'},h('span',{class:'shape',title:'Length, character set and a short SHA-256 — compare it with what `envkeep set` printed'},o.d.shape||''),
+        h('span',null,'Hides itself after a minute')):null,
+    o?h('div',{class:'fuse',style:'animation-duration:'+Math.max(0,(o.until-Date.now())/1000)+'s'}):null);
+
+  const kids=[f?h('div',{class:'path'},f+'/'):null,h('h1',{class:'title'},keyOf(n))];
+  if(tg.length)kids.push(h('div',{class:'tags'},tg.map(t=>h('button',{class:'chip',title:'Show everything tagged '+t,
+    onclick:()=>go('secrets',{project:null,tags:new Set([t]),sel:n})},'#'+t))));
+  kids.push(strip);
+
+  if(m.fields.length){
+    kids.push(h('div',{class:'sect'},h('h3',null,'Fields'),h('div',{class:'kv'},m.fields.map(k=>{
+      const open=!!(o&&o.fields[k]);
+      return h('div',{class:'kv-row'},h('span',{class:'k',title:k},k),
+        h('span',{class:'v'+(open?' open':'')},open?o.d.fields[k]:'•'.repeat(12)),
+        h('button',{class:'icon',title:open?'Hide':'Reveal',html:open?I.eyeoff:I.eye,onclick:()=>toggleField(n,k)}),
+        h('button',{class:'icon',title:'Copy '+k,html:I.copy,onclick:async()=>{
+          try{const x=await opened(n,'copy');copy(x.d.fields[k],'Copied '+k,true);renderDetail();}catch(e){fail(e);}}}));
+    }))));
+  }
+  if(m.notes)kids.push(h('div',{class:'sect'},h('h3',null,'Notes'),h('p',{class:'notes'},m.notes)));
+
+  const cmds=[['Read it',getCmd(n)],['Export it',exportCmd(n)]];
+  if(m.fields.length)cmds.push(['Read a field',getCmd(n)+' --field '+shq(m.fields[0])]);
+  kids.push(h('div',{class:'sect'},h('h3',null,'For your coding agent'),
+    h('div',{class:'kv'},cmds.map(([what,c])=>h('div',{class:'cmd'},h('span',{class:'what'},what),
+      h('code',{title:c},c),h('button',{class:'icon',title:'Copy command',html:I.copy,onclick:()=>copy(c,'Copied the command')})))),
+    h('p',{class:'hint'},'These print the value on demand. Nothing is written to disk in plain text.')));
+
+  pane.replaceChildren(head,h('div',{class:'pane-body'},h('div',{class:'wrap'},kids)));
+}
+async function toggleValue(n){
+  try{const o=S.open[n];
+    if(o&&o.value){o.value=false;}else{(await opened(n,'reveal')).value=true;}
+    renderDetail();}catch(e){fail(e);}
+}
+async function toggleField(n,k){
+  try{const o=S.open[n];
+    if(o&&o.fields[k]){o.fields[k]=false;}else{(await opened(n,'reveal')).fields[k]=true;}
+    renderDetail();}catch(e){fail(e);}
+}
+async function removeSecret(n){
+  const more=S.data.members.length>1?' for everyone with access':'';
+  if(!await confirmBox('Delete '+keyOf(n)+'?',
+    'This removes '+n+more+'. If the key was ever shared, revoke it with the provider too.','Delete secret',true))return;
+  try{await api('/api/delete',{name:n});forget(n);S.sel=null;toast('Deleted '+keyOf(n));await load();}catch(e){fail(e);}
 }
 
-async function sync(){
-  try{const j=await api('/api/sync',{method:'POST',body:'{}'});
-    toast('Synced '+j.count+' secret'+(j.count===1?'':'s')+' to Keychain');}catch(e){toast(e.message);}
+/* ---------- new / edit ---------- */
+let form=null;
+function startNew(){form={name:'',folder:S.project||'',value:'',tags:'',notes:'',fields:[]};
+  S.view='secrets';S.mode='new';render();$('#main').classList.add('has-sel');
+  setTimeout(()=>{const e=$(form.folder?'#f_name':'#f_folder');if(e)e.focus();},30);}
+async function startEdit(n){
+  try{const d=await fetchSecret(n,'edit');
+    form={orig:n,name:keyOf(n),folder:folderOf(n),value:d.value,tags:(d.tags||[]).join(' '),
+      notes:d.notes||'',fields:Object.entries(d.fields||{})};
+    S.mode='edit';renderDetail();setTimeout(()=>{const e=$('#f_value');if(e)e.focus();},30);
+  }catch(e){fail(e);}
 }
-async function lock(){
-  try{const j=await api('/api/lock',{method:'POST',body:'{}'});
-    for(const k in revealed)delete revealed[k];
-    bioUntil=0;                       // re-require Touch ID
-    render();
-    if(GATE_ON){
-      toast('Locked'+(j.count?(' — purged '+j.count+' cached'):''));
-      boot();                         // re-check lock state → show unlock screen if needed
-    } else {
-      toast('⚠ Reveals are NOT blocked — enable a gate in Settings (passphrase / 2FA / Touch ID)'
-        +(j.count?('. Purged '+j.count+' cached.'):''));
-    }
-  }catch(e){toast(e.message);}
+function shapeOf(v){
+  if(!v)return {text:'',warn:false};
+  const bits=[plural(v.length,'char')];
+  if(/^[0-9a-f]+$/.test(v))bits.push('lowercase hex');
+  else if(/^[A-Za-z0-9_-]+$/.test(v))bits.push('url-safe base64');
+  else if(v.includes('\n'))bits.push(v.split('\n').length+' lines');
+  const edged=v!==v.trim();
+  if(edged)bits.push('starts or ends with whitespace, which will be stored as typed');
+  return {text:bits.join(', '),warn:edged};
+}
+function editForm(){
+  const isNew=S.mode==='new';
+  const dl=h('datalist',{id:'folders'},Object.keys(projects()).filter(Boolean).sort().map(f=>h('option',{value:f})));
+  const shape=h('p',{class:'hint',id:'f_shape'});
+  const paintShape=()=>{const s=shapeOf(form.value);shape.textContent=s.text;shape.classList.toggle('warn',s.warn);};
+  const fieldRows=h('div',{id:'f_fields'});
+  const paintFields=()=>{fieldRows.replaceChildren(...form.fields.map((kv,i)=>h('div',{class:'frow'},
+    h('input',{class:'field mono',placeholder:'USERNAME',value:kv[0],'aria-label':'Field name',autocomplete:'off',spellcheck:false,oninput:e=>{kv[0]=e.target.value;}}),
+    h('input',{class:'field mono',placeholder:'value',value:kv[1],'aria-label':'Field value',autocomplete:'off',spellcheck:false,oninput:e=>{kv[1]=e.target.value;}}),
+    h('button',{class:'icon danger',type:'button',title:'Remove field',html:I.x,onclick:()=>{form.fields.splice(i,1);paintFields();}}))));};
+  paintFields();paintShape();
+  const cancel=()=>{S.mode='view';form=null;if(!S.sel)$('#main').classList.remove('has-sel');renderDetail();};
+  const body=h('form',{class:'form wrap',autocomplete:'off',onsubmit:e=>{e.preventDefault();saveForm();},
+      onkeydown:e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey)){e.preventDefault();saveForm();}}},
+    dl,
+    h('div',{class:'two'},
+      h('div',null,h('label',{for:'f_folder'},'Project ',h('small',null,'optional')),
+        h('input',{class:'field mono',id:'f_folder',list:'folders',placeholder:'my-app',value:form.folder,autocomplete:'off',spellcheck:false,oninput:e=>{form.folder=e.target.value;}})),
+      h('div',null,h('label',{for:'f_name'},'Name'),
+        h('input',{class:'field mono',id:'f_name',placeholder:'OPENAI_API_KEY',value:form.name,autocomplete:'off',spellcheck:false,oninput:e=>{form.name=e.target.value;}}))),
+    h('label',{for:'f_value'},'Value'),
+    h('textarea',{class:'area mono',id:'f_value',placeholder:'Paste the secret',value:form.value,spellcheck:false,
+      oninput:e=>{form.value=e.target.value;paintShape();}}),
+    shape,
+    h('label',{for:'f_tags'},'Tags ',h('small',null,'separate with spaces')),
+    h('input',{class:'field',id:'f_tags',placeholder:'prod db payments',value:form.tags,autocomplete:'off',spellcheck:false,oninput:e=>{form.tags=e.target.value;}}),
+    h('label',null,'Fields ',h('small',null,'a username, URL or anything else that belongs with this secret')),
+    fieldRows,
+    h('button',{class:'btn sm',type:'button',onclick:()=>{form.fields.push(['','']);paintFields();
+      const r=fieldRows.lastChild;if(r)r.firstChild.focus();}},h('span',{html:I.plus}),'Add a field'),
+    h('label',{for:'f_notes'},'Notes ',h('small',null,'never loaded into your shell')),
+    h('textarea',{class:'area',id:'f_notes',placeholder:'Rotate quarterly. Owned by payments.',value:form.notes,
+      style:'min-height:56px',oninput:e=>{form.notes=e.target.value;}}),
+    h('div',{class:'form-actions'},
+      h('button',{class:'btn primary',id:'f_save'},isNew?'Add secret':'Save changes'),
+      h('button',{class:'btn quiet',type:'button',onclick:cancel},'Cancel'),
+      h('span',{class:'grow'}),h('kbd',null,'⌘↵')),
+    h('p',{class:'hint'},S.data&&S.data.git
+      ?'Saving re-encrypts the vault for everyone with access, then commits and pushes it.'
+      :'Saving re-encrypts the vault for everyone with access.'));
+  return [h('div',{class:'pane-head'},
+      h('button',{class:'icon back',title:'Cancel',html:I.back,onclick:cancel}),
+      h('h1',null,isNew?'New secret':'Edit '+keyOf(form.orig))),
+    h('div',{class:'pane-body'},body)];
+}
+async function saveForm(){
+  const folder=form.folder.trim().replace(/^\/+|\/+$/g,''),name=form.name.trim().replace(/^\/+|\/+$/g,'');
+  if(!name){toast('Give the secret a name','bad');$('#f_name').focus();return;}
+  if(!form.value){toast('Paste a value to store','bad');$('#f_value').focus();return;}
+  let full=folder?folder+'/'+name:name;
+  const fields={};
+  for(const [k,v] of form.fields){const key=k.trim();if(key)fields[key]=v;}
+  const tags=form.tags.split(/[\s,]+/).map(t=>t.replace(/^#/,'')).filter(Boolean);
+  const btn=$('#f_save');btn.disabled=true;
+  try{
+    const isNew=S.mode==='new';
+    if(isNew&&names().includes(full))throw new Error(full+' already exists. Open it to edit it.');
+    if(!isNew&&full!==form.orig){full=(await api('/api/rename',{from:form.orig,to:full})).name;forget(form.orig);}
+    await api('/api/set',{name:full,value:form.value,notes:form.notes,fields,tags});
+    forget(full);S.mode='view';S.sel=full;form=null;
+    if(S.project!=null&&folderOf(full)!==S.project)S.project=folderOf(full);
+    toast(isNew?'Added '+keyOf(full):'Saved '+keyOf(full));
+    await load();
+  }catch(e){btn.disabled=false;fail(e);}
 }
 
-async function load(){
-  const j=await api('/api/list');
-  SECRETS=j.secrets;TAGS=j.tags||{};MEMBERS=j.members;TOUCHID=!!j.touchid;UNLOCK_MIN=j.unlock_minutes||15;
-  // drop any active filter whose tag no longer exists anywhere
-  const live=new Set(Object.values(TAGS).flat());
-  activeTags=new Set([...activeTags].filter(t=>live.has(t)));
-  GATE_ON=!!(j.touchid||j.totp||j.key_protected);
-  $('#memcount').innerHTML='<svg width="13" height="13" viewBox="0 0 24 24" fill="none" '
-    +'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'
-    +'<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/>'
-    +'<path d="M22 21v-2a4 4 0 0 0-3-3.87"/></svg>'
-    +MEMBERS.length+' member'+(MEMBERS.length===1?'':'s')+' with access';
-  if(current!=null&&current!==''&&!Object.keys(folders()).includes(current))current=null;
-  renderNav();render();
+/* ---------- activity ---------- */
+const ACT={get:'Read',reveal:'Revealed',add:'Added',update:'Changed',remove:'Deleted',field:'Field changed',
+  note:'Note changed',tag:'Tags changed',rename:'Renamed',import:'Imported',lock:'Locked',unlock:'Unlocked',
+  autolock:'Auto-locked',sync:'Synced','add-member':'Member added','remove-member':'Member removed',
+  'rotate-identity':'Key rotated','protect-key':'Passphrase set','unprotect-key':'Passphrase removed',
+  '2fa-enable':'2FA turned on','2fa-disable':'2FA turned off',env:'Project loaded',show:'Inspected'};
+const ACT_W=new Set(['add','update','field','note','tag','rename','import','add-member','rotate-identity','protect-key','2fa-enable']);
+const ACT_D=new Set(['remove','remove-member','unprotect-key','2fa-disable']);
+function renderActivity(){
+  const head=h('div',{class:'pane-head'},h('h1',null,'Activity'),
+    h('span',{class:'sub'},'Names and actions only. Values are never written to the log.'),h('span',{class:'grow'}),
+    h('button',{class:'btn sm',onclick:()=>{S.log=null;render();}},'Refresh'));
+  const body=h('div',{class:'pane-body'});
+  const pane=h('section',{class:'pane page'},head,body);
+  if(!S.log){body.append(h('div',{class:'blank'},'Loading…'));
+    api('/api/log?tail=400').then(j=>{S.log=j;if(S.view==='activity')render();}).catch(fail);return pane;}
+  if(!S.log.enabled&&!S.log.entries.length){body.append(h('div',{class:'blank'},h('strong',null,'The access log is off'),
+    'Turn it on to see who read and changed what.',h('div',null,h('button',{class:'btn',onclick:()=>go('settings')},'Open settings'))));return pane;}
+  if(!S.log.entries.length){body.append(h('div',{class:'blank'},h('strong',null,'Nothing logged yet'),
+    'Reads and changes from the app and the CLI appear here.'));return pane;}
+  const tbl=h('table',{class:'log'}),known=new Set(names());let day='';
+  const fmtDay=new Intl.DateTimeFormat(undefined,{weekday:'long',month:'long',day:'numeric',year:'numeric'});
+  const fmtTime=new Intl.DateTimeFormat(undefined,{hour:'2-digit',minute:'2-digit'});
+  for(const e of S.log.entries.slice().reverse()){
+    const d=new Date(e.ts),dk=isNaN(d)?e.ts.slice(0,10):fmtDay.format(d);
+    if(dk!==day){day=dk;tbl.append(h('tr',{class:'day'},h('td',{colSpan:4},dk)));}
+    const cls='act'+(ACT_W.has(e.action)?' w':ACT_D.has(e.action)?' d':'');
+    tbl.append(h('tr',null,h('td',{class:'t'},isNaN(d)?'':fmtTime.format(d)),
+      h('td',{class:'a'},h('span',{class:cls},ACT[e.action]||e.action)),
+      h('td',null,known.has(e.name)
+        ?h('button',{class:'n',onclick:()=>go('secrets',{project:null,tags:new Set(),sel:e.name})},e.name)
+        :h('span',{class:'n'},e.name)),
+      h('td',{class:'src'},e.source==='gui'?'App':e.source==='cli'?'CLI':e.source)));
+  }
+  body.append(tbl);return pane;
 }
 
-// ---- settings ----
-async function openSettings(){
-  setView('settings');
-  let j;
-  try{j=await api('/api/settings');}catch(e){toast(e.message);return;}
-  // security
-  const lvl=currentLevel(j);
-  [...$('#seg-level').children].forEach(b=>b.classList.toggle('on',b.dataset.v===lvl));
-  [...$('#seg-cache').children].forEach(b=>b.classList.toggle('on',b.dataset.v===j.cache));
-  $('#row-autolock').style.display=(j.cache==='keychain')?'':'none';
-  $('#set-autolock').value=j.autolock;
-  $('#set-relock').value=j.unlock_minutes;UNLOCK_MIN=j.unlock_minutes;
-  $('#set-log').checked=!!j.log;
-  $('#set-touchid').checked=!!j.touchid;TOUCHID=!!j.touchid;
-  // two-factor
-  $('#totp-state').textContent=j.totp_enabled?'· enabled':'· off';
-  $('#totp-off').hidden=j.totp_enabled;
-  $('#totp-on').hidden=!j.totp_enabled;
-  $('#totp-setup').hidden=true;
-  // vault key encryption
-  $('#keyprot-state').textContent=j.key_protected?'· encrypted':'· off';
-  $('#keyprot-off').hidden=j.key_protected;
-  $('#keyprot-on').hidden=!j.key_protected;
-  // identity
-  $('#set-pub').textContent=j.pubkey||'(unavailable)';
-  $('#set-identity').textContent=j.identity;
-  $('#set-vault').textContent=j.vault_dir;
-  $('#set-logpath').textContent=j.access_log;
-  $('#set-version').textContent=j.version;
-  $('#set-copypub').onclick=()=>writeClip(j.pubkey,'Copied public key');
-  // team
-  $('#set-memcount').textContent=j.members.length+' with access';
-  const mm=$('#set-members');mm.innerHTML='';
-  j.members.forEach(m=>{
-    const row=el('div','set-member');
-    row.appendChild(el('b',null,m.alias||'member'));
-    row.appendChild(el('code',null,m.key));
-    if(m.key===j.pubkey){
-      row.appendChild(el('span','set-help','(you)'));
-    } else {
-      const rm=el('button','iconbtn danger');rm.title='Remove member';rm.innerHTML=ICON.trash;
-      rm.onclick=async()=>{
-        if(!confirm('Remove '+(m.alias||'this member')+' and re-encrypt the vault?'))return;
-        try{await api('/api/remove-member',{method:'POST',body:JSON.stringify({who:m.key})});
-          toast('Member removed');openSettings();}catch(e){toast(e.message);}
-      };
-      row.appendChild(rm);
-    }
-    mm.appendChild(row);
-  });
+/* ---------- settings ---------- */
+function seg(options,current,onpick){
+  return h('div',{class:'seg',role:'group'},options.map(([v,label])=>
+    h('button',{type:'button','aria-pressed':String(v===current),onclick:()=>onpick(v)},label)));
 }
-function currentLevel(j){
+function toggle(checked,onchange,label){
+  return h('label',{class:'switch'},h('input',{type:'checkbox',checked,'aria-label':label,onchange:e=>onchange(e.target.checked,e.target)}),h('span'));
+}
+function opt(title,help,control){return h('div',{class:'opt'},h('div',null,h('b',null,title),h('span',{class:'help'},help)),control);}
+async function setConfig(key,value,msg){
+  try{await api('/api/config',{key,value});if(msg)toast(msg);await loadSettings();return true;}
+  catch(e){fail(e);return false;}
+}
+function level(j){
   if(j.cache==='keychain'&&!j.touchid&&!j.totp_enabled)return 'relaxed';
   if(j.cache==='none'&&j.touchid&&!j.totp_enabled)return 'balanced';
   if(j.cache==='none'&&j.touchid&&j.totp_enabled)return 'strict';
-  return null;  // custom
+  return null;
 }
 async function applyLevel(v){
   const sets=v==='relaxed'?[['cache','keychain'],['touchid',false],['autolock',60],['unlock_minutes',60]]
     :v==='balanced'?[['cache','none'],['touchid',true],['unlock_minutes',15]]
     :[['cache','none'],['touchid',true],['unlock_minutes',5]];
-  for(const [k,val] of sets)await setConfig(k,val);
-  toast('Security level: '+v+(v==='strict'?' — add 2FA for max':''));
-  openSettings();
+  try{for(const [key,value] of sets)await api('/api/config',{key,value});
+    toast(v==='strict'&&!S.settings.totp_enabled?'Strict applied. Turn on two-factor below to finish it.':'Protection set to '+v);
+    await loadSettings();}catch(e){fail(e);}
 }
-async function setConfig(key,value){
-  try{await api('/api/config',{method:'POST',body:JSON.stringify({key,value})});
-    return true;}catch(e){toast(e.message);return false;}
+async function loadSettings(){S.settings=await api('/api/settings');
+  try{S.data=await api('/api/list');}catch(e){}
+  if(S.view==='settings')render();}
+function renderSettings(){
+  const head=h('div',{class:'pane-head'},h('h1',null,'Settings'));
+  const body=h('div',{class:'pane-body'});
+  const pane=h('section',{class:'pane page'},head,body);
+  const j=S.settings;
+  if(!j){body.append(h('div',{class:'blank'},'Loading…'));loadSettings().catch(fail);return pane;}
+  const theme=localStorage.getItem('envkeep-theme')||'auto';
+
+  const protection=h('section',null,h('h2',null,'Protection'),
+    h('p',{class:'lede'},'How much stands between an unlocked Mac and a secret value.'),
+    opt('Preset','Sets the options below in one step.',
+      seg([['relaxed','Relaxed'],['balanced','Balanced'],['strict','Strict']],level(j),applyLevel)),
+    opt('Where decrypted values live','On demand keeps nothing readable between reads. The Keychain cache is faster.',
+      seg([['none','On demand'],['keychain','Keychain cache']],j.cache,v=>setConfig('cache',v,v==='none'?'Values are now decrypted on demand':'Values are now cached in the Keychain'))),
+    j.cache==='keychain'?opt('Empty the cache when idle','Minutes without a read before cached values are removed. 0 keeps them.',
+      h('input',{class:'field num',type:'number',min:0,value:j.autolock,'aria-label':'Idle minutes',
+        onchange:e=>setConfig('autolock',Math.max(0,parseInt(e.target.value||'0',10)),'Idle limit saved')})):null,
+    opt('Touch ID before a value is shown','Asks for Touch ID or your Mac password to reveal or copy. Works in the Envkeep app.',
+      toggle(j.touchid,v=>setConfig('touchid',v,v?'Touch ID is now required':'Touch ID is no longer required'),'Require Touch ID')),
+    opt('Ask again after','Minutes an unlock lasts before Touch ID, the code or the passphrase is needed again.',
+      h('input',{class:'field num',type:'number',min:1,value:j.unlock_minutes,'aria-label':'Minutes unlocked',
+        onchange:e=>setConfig('unlock_minutes',Math.max(1,parseInt(e.target.value||'15',10)),'Unlock window saved')})),
+    opt('Access log','Records which secret was read or changed, and when. Never the value.',
+      toggle(j.log,v=>setConfig('log',v,v?'The access log is on':'The access log is off'),'Access log')));
+
+  // two-factor
+  const tf=h('section',null,h('h2',null,'Two-factor code',h('span',{class:'state'+(j.totp_enabled?' on':'')},j.totp_enabled?'On':'Off')),
+    h('p',{class:'lede'},'Require a 6-digit code from an authenticator app (1Password, Authy, Google Authenticator) before any value is shown.'));
+  if(j.totp_enabled){
+    tf.append(h('button',{class:'btn danger',onclick:async()=>{
+      const code=await askCode('Turn off two-factor','Enter a current code to confirm.','Turn off');if(code==null)return;
+      try{await api('/api/totp/disable',{code});toast('Two-factor is off');await loadSettings();}catch(e){fail(e);}}},'Turn off two-factor'));
+  }else if(S.totpSetup){
+    const t=S.totpSetup,code=h('input',{class:'field mono',inputMode:'numeric',maxLength:6,placeholder:'000000','aria-label':'6-digit code'});
+    const enable=async()=>{try{await api('/api/totp/enable',{code:code.value.trim()});S.totpSetup=null;
+      toast('Two-factor is on');await loadSettings();}catch(e){fail(e);code.select();}};
+    code.addEventListener('keydown',e=>{if(e.key==='Enter')enable();});
+    tf.append(h('p',{class:'hint'},'1. Add this key to your authenticator app.'),
+      h('div',{class:'kv',style:'margin-top:8px'},
+        h('div',{class:'cmd'},h('span',{class:'what'},'Setup key'),h('code',null,t.secret),
+          h('button',{class:'icon',title:'Copy setup key',html:I.copy,onclick:()=>copy(t.secret,'Copied the setup key')})),
+        h('div',{class:'cmd'},h('span',{class:'what'},'Setup link'),h('code',null,t.uri),
+          h('button',{class:'icon',title:'Copy setup link',html:I.copy,onclick:()=>copy(t.uri,'Copied the setup link')}))),
+      h('p',{class:'hint'},'2. Enter the code it shows.'),
+      h('div',{class:'inline'},code,h('button',{class:'btn primary',onclick:enable},'Turn on'),
+        h('button',{class:'btn quiet',onclick:()=>{S.totpSetup=null;render();}},'Cancel')));
+  }else{
+    tf.append(h('button',{class:'btn',onclick:async()=>{
+      try{S.totpSetup=await api('/api/totp/setup',{});render();}catch(e){fail(e);}}},'Set up two-factor'));
+  }
+
+  // passphrase on the key
+  const kp=h('section',null,h('h2',null,'Passphrase on your key',h('span',{class:'state'+(j.key_protected?' on':'')},j.key_protected?'On':'Off')),
+    h('p',{class:'lede'},'Encrypts the key file on this Mac, so a copied file is useless without the passphrase. You unlock once per session, in the app or with envkeep unlock.'));
+  const pw=h('input',{class:'field',type:'password',autocomplete:'new-password',
+    placeholder:j.key_protected?'Current passphrase':'New passphrase, 8 characters or more','aria-label':'Passphrase'});
+  if(j.key_protected){
+    const off=async()=>{if(!pw.value){pw.focus();return;}
+      try{await api('/api/unprotect-key',{passphrase:pw.value});toast('The passphrase is removed');await loadSettings();}
+      catch(e){toast(e.message==='wrong passphrase'?'That passphrase did not open the key':e.message,'bad');pw.select();}};
+    kp.append(h('div',{class:'inline'},pw,h('button',{class:'btn danger',onclick:off},'Remove passphrase')));
+  }else{
+    const pw2=h('input',{class:'field',type:'password',autocomplete:'new-password',placeholder:'Type it again','aria-label':'Confirm passphrase'});
+    const on=async()=>{
+      if(pw.value.length<8){toast('Use 8 characters or more','bad');pw.focus();return;}
+      if(pw.value!==pw2.value){toast('The two passphrases are different','bad');pw2.select();return;}
+      if(!await confirmBox('Set this passphrase?','There is no way to recover the key if the passphrase is forgotten. Teammates keep their own access.','Set passphrase'))return;
+      try{await api('/api/protect-key',{passphrase:pw.value});toast('Your key is now encrypted with the passphrase');await loadSettings();}catch(e){fail(e);}};
+    kp.append(h('div',{class:'inline'},pw,pw2,h('button',{class:'btn',onclick:on},'Set passphrase')));
+  }
+
+  // team
+  const team=h('section',null,h('h2',null,'People with access',h('span',{class:'state'},String(j.members.length))),
+    h('p',{class:'lede'},'Each person is an age public key. Adding or removing one re-encrypts the vault.'),
+    h('div',{class:'kv'},j.members.map(m=>h('div',{class:'kv-row'},
+      h('span',{class:'k',title:m.alias},m.alias||'member'),h('span',{class:'v',title:m.key},m.key),
+      m.key===j.pubkey?h('span',{class:'chip on'},'You')
+        :h('button',{class:'icon danger',title:'Remove '+(m.alias||'member'),html:I.trash,onclick:async()=>{
+          if(!await confirmBox('Remove '+(m.alias||'this person')+'?',
+            'The vault is re-encrypted without their key. They may still hold values they already read, so rotate anything sensitive.','Remove access',true))return;
+          try{await api('/api/remove-member',{who:m.key});toast('Removed '+(m.alias||'member'));await loadSettings();}catch(e){fail(e);}}})))));
+  const alias=h('input',{class:'field',placeholder:'Name',style:'flex:0 0 120px','aria-label':'Name',autocomplete:'off'});
+  const key=h('input',{class:'field mono',placeholder:'age1… public key','aria-label':'Public key',autocomplete:'off',spellcheck:false});
+  team.append(h('div',{class:'inline'},alias,key,h('button',{class:'btn',onclick:async()=>{
+    if(!key.value.trim()){key.focus();return;}
+    try{await api('/api/add-member',{alias:alias.value.trim(),pubkey:key.value.trim()});
+      toast('Added '+(alias.value.trim()||'member'));await loadSettings();}catch(e){fail(e);}}},'Add person')),
+    h('p',{class:'hint'},'A teammate gets their key with envkeep pubkey.'));
+
+  const here=h('section',null,h('h2',null,'This Mac'),
+    h('div',{class:'kv',style:'margin-top:10px'},
+      [['Your public key',j.pubkey||'Locked',true],['Key file',j.identity],['Vault folder',j.vault_dir],['Access log',j.access_log],['Version',j.version]]
+        .map(([k,v,cp])=>h('div',{class:'cmd'},h('span',{class:'what'},k),h('code',{title:v},v),
+          cp&&j.pubkey?h('button',{class:'icon',title:'Copy public key',html:I.copy,onclick:()=>copy(j.pubkey,'Copied your public key')}):null))),
+    opt('Appearance','Follow macOS, or pick one.',
+      seg([['auto','Auto'],['light','Light'],['dark','Dark']],theme,v=>{localStorage.setItem('envkeep-theme',v);applyTheme();render();})));
+
+  body.append(h('div',{class:'settings'},protection,tf,kp,team,here));
+  return pane;
 }
 
-// ---- command palette ----
-let PALF=[],palIdx=0;
-function buildCommands(){
-  const c=[];
-  c.push({k:'action',ic:'+',label:'New secret',run:openModal});
-  c.push({k:'action',ic:'L',label:'Lock — purge cached secrets',run:lock});
-  c.push({k:'action',ic:'S',label:'Sync to Keychain',run:sync});
-  c.push({k:'go',ic:'#',label:'Go to: All secrets',run:()=>{current=null;render();renderNav();}});
-  Object.keys(folders()).filter(f=>f).sort().forEach(f=>
-    c.push({k:'project',ic:'/',label:'Go to project: '+f,run:()=>{current=f;render();renderNav();}}));
-  Object.keys(folders()).filter(f=>f).sort().forEach(f=>
-    c.push({k:'env',ic:'$',label:'Copy env cmd: '+f,sub:'envkeep env '+f,
-      run:()=>writeClip('envkeep env '+f,'Copied command','envkeep env '+f)}));
-  [...new Set(Object.values(TAGS).flat())].sort().forEach(t=>
-    c.push({k:'tag',ic:'#',label:'Filter by tag: #'+t,
-      run:()=>{current=null;activeTags=new Set([t]);render();renderNav();}}));
-  SECRETS.slice().sort().forEach(full=>{
-    c.push({k:'cmd',ic:'>',label:'Copy command: '+full,sub:getCmd(full),
-      run:()=>writeClip(getCmd(full),'Copied command for '+keyOf(full),getCmd(full))});
-    c.push({k:'value',ic:'*',label:'Copy value: '+full,
-      run:async()=>{try{const j=await apiReveal(full);
-        writeClip(j.value,'Copied value of '+keyOf(full),null,true);}catch(e){toast(e.message);}}});
+/* ---------- lock ---------- */
+async function lock(){
+  try{const j=await api('/api/lock',{});forgetAll();bioUntil=0;
+    if(!j.gated)toast('Nothing is set to ask before a value is shown, so Lock only cleared the cache. Add a gate in Settings.','warn');
+    else toast(j.count?'Locked. Removed '+plural(j.count,'cached value')+'.':'Locked');
+    await boot();
+  }catch(e){fail(e);}
+}
+
+/* ---------- command palette ---------- */
+function palette(){
+  const cmds=[
+    {kind:'Action',label:'New secret',run:()=>startNew()},
+    {kind:'Action',label:'Lock the vault',run:lock},
+    {kind:'Go to',label:'All secrets',run:()=>go('secrets',{project:null,tags:new Set(),sel:null})},
+    {kind:'Go to',label:'Activity',run:()=>go('activity')},
+    {kind:'Go to',label:'Settings',run:()=>go('settings')},
+  ];
+  if(S.data&&S.data.cache==='keychain')cmds.push({kind:'Action',label:'Refresh the Keychain cache',run:async()=>{
+    try{const j=await api('/api/sync',{});toast('Cached '+plural(j.count,'value')+' in the Keychain');}catch(e){fail(e);}}});
+  Object.keys(projects()).filter(Boolean).sort().forEach(f=>cmds.push({kind:'Project',mono:f,run:()=>go('secrets',{project:f,sel:null})}));
+  Object.keys(allTags()).sort().forEach(t=>cmds.push({kind:'Tag',mono:'#'+t,run:()=>go('secrets',{project:null,tags:new Set([t]),sel:null})}));
+  names().forEach(n=>{
+    cmds.push({kind:'Open',mono:n,run:()=>go('secrets',{project:null,tags:new Set(),sel:n})});
+    cmds.push({kind:'Copy value',mono:n,run:()=>copyValue(n)});
+    cmds.push({kind:'Copy command',mono:n,run:()=>copy(exportCmd(n),'Copied the command')});
   });
-  return c;
+  let hits=cmds,idx=0;
+  const input=h('input',{placeholder:'Find a secret, project or action',autocomplete:'off',spellcheck:false,'aria-label':'Command palette'});
+  const box=h('div',{class:'results',role:'listbox'});
+  const paint=()=>{box.replaceChildren();
+    if(!hits.length){box.append(h('div',{class:'none'},'Nothing matches'));return;}
+    hits.slice(0,60).forEach((c,i)=>box.append(h('div',{class:'o',role:'option','aria-selected':String(i===idx),
+      onmousemove:()=>{if(idx!==i){idx=i;paint();}},onclick:()=>{closeOverlay();c.run();}},
+      h('span',{class:'l'},c.mono?h('b',null,c.mono):c.label),h('span',{class:'kind'},c.kind))));
+    const a=box.children[idx];if(a)a.scrollIntoView({block:'nearest'});};
+  input.addEventListener('input',()=>{const q=input.value.toLowerCase().trim();idx=0;
+    hits=q?cmds.filter(c=>((c.mono||c.label)+' '+c.kind).toLowerCase().includes(q)):cmds;paint();});
+  input.addEventListener('keydown',e=>{
+    if(e.key==='ArrowDown'){e.preventDefault();idx=Math.min(Math.min(hits.length,60)-1,idx+1);paint();}
+    else if(e.key==='ArrowUp'){e.preventDefault();idx=Math.max(0,idx-1);paint();}
+    else if(e.key==='Enter'){e.preventDefault();const c=hits[idx];if(c){closeOverlay();c.run();}}});
+  paint();overlay(h('div',{class:'panel'},input,box),'palette');input.focus();
 }
-function openPalette(){PALL=buildCommands();palIdx=0;$('#palette').hidden=false;
-  $('#pq').value='';renderPalette('');setTimeout(()=>$('#pq').focus(),20);}
-function closePalette(){$('#palette').hidden=true;}
-let PALL=[];
-function renderPalette(q){
-  q=q.toLowerCase().trim();
-  PALF=q?PALL.filter(c=>c.label.toLowerCase().includes(q)||(c.sub&&c.sub.toLowerCase().includes(q))):PALL;
-  PALF=PALF.slice(0,50);
-  if(palIdx>=PALF.length)palIdx=Math.max(0,PALF.length-1);
-  const box=$('#presults');box.innerHTML='';
-  if(!PALF.length){box.innerHTML='<div class="none">No matching commands</div>';return;}
-  PALF.forEach((c,i)=>{
-    const o=el('div','opt'+(i===palIdx?' active':''));
-    o.appendChild(el('span','ic',c.ic));
-    const lbl=el('span','lbl',c.label);o.appendChild(lbl);
-    o.appendChild(el('span','kind',c.k));
-    o.onmousemove=()=>{if(palIdx!==i){palIdx=i;highlight();}};
-    o.onclick=()=>{closePalette();c.run();};
-    box.appendChild(o);
-  });
-}
-function highlight(){const box=$('#presults');
-  [...box.children].forEach((ch,i)=>ch.classList.toggle('active',i===palIdx));
-  const a=box.children[palIdx];if(a&&a.scrollIntoView)a.scrollIntoView({block:'nearest'});}
 
-// wire up
-$('#newBtn').onclick=()=>openModal();
-$('#m_cancel').onclick=closeModal;
-$('#m_save').onclick=saveModal;
-$('#c_cancel').onclick=closeConfirm;
-$('#c_ok').onclick=doDelete;
-$('#lockBtn').onclick=lock;
-$('#cmdkBtn').onclick=openPalette;
-$('#settingsBtn').onclick=openSettings;
-// settings: storage mode (segmented)
-$('#seg-cache').addEventListener('click',async e=>{
-  const b=e.target.closest('button[data-v]');if(!b)return;
-  if(await setConfig('cache',b.dataset.v)){toast('Storage mode: '+b.dataset.v);openSettings();}
-});
-$('#set-autolock').addEventListener('change',async e=>{
-  const v=Math.max(0,parseInt(e.target.value||'0',10));
-  if(await setConfig('autolock',v))toast('Auto-lock: '+v+' min');
-});
-$('#set-log').addEventListener('change',async e=>{
-  if(await setConfig('log',e.target.checked))toast('Access log '+(e.target.checked?'on':'off'));
-});
-$('#set-touchid').addEventListener('change',async e=>{
-  if(await setConfig('touchid',e.target.checked)){TOUCHID=e.target.checked;
-    toast('Touch ID '+(e.target.checked?'required to reveal':'off'));}
-  else e.target.checked=!e.target.checked;
-});
-// security level presets
-$('#seg-level').addEventListener('click',e=>{
-  const b=e.target.closest('button[data-v]');if(b)applyLevel(b.dataset.v);});
-// auto-relock window
-$('#set-relock').addEventListener('change',async e=>{
-  const v=Math.max(1,parseInt(e.target.value||'15',10));
-  if(await setConfig('unlock_minutes',v)){UNLOCK_MIN=v;toast('Auto-relock: '+v+' min');}
-});
-// two-factor enroll / disable
-$('#totp-start').onclick=async()=>{
-  try{const j=await api('/api/totp/setup',{method:'POST',body:'{}'});
-    $('#totp-secret').textContent=j.secret;$('#totp-uri').textContent=j.uri;
-    $('#totp-copysecret').onclick=()=>writeClip(j.secret,'Copied setup key');
-    $('#totp-copyuri').onclick=()=>writeClip(j.uri,'Copied otpauth URI');
-    $('#totp-off').hidden=true;$('#totp-setup').hidden=false;
-    setTimeout(()=>$('#totp-confirm').focus(),30);
-  }catch(e){toast(e.message);}
-};
-$('#totp-cancel').onclick=()=>{$('#totp-setup').hidden=true;$('#totp-off').hidden=false;};
-$('#totp-enable').onclick=async()=>{
-  const code=$('#totp-confirm').value.trim();
-  try{await api('/api/totp/enable',{method:'POST',body:JSON.stringify({code})});
-    toast('2FA enabled');await load();openSettings();}catch(e){toast(e.message);}
-};
-$('#totp-disable').onclick=async()=>{
-  const code=await promptCode('Disable 2FA','Enter a current 6-digit code to confirm.','Disable');
-  if(code==null)return;
-  try{await api('/api/totp/disable',{method:'POST',body:JSON.stringify({code})});
-    toast('2FA disabled');await load();openSettings();}catch(e){toast(e.message);}
-};
-// unlock modal
-$('#unlock-ok').onclick=()=>resolveCode($('#unlock-code').value.trim());
-$('#unlock-cancel').onclick=()=>resolveCode(null);
-$('#unlock-code').addEventListener('keydown',e=>{if(e.key==='Enter')resolveCode(e.target.value.trim());});
-$('#set-lock').onclick=lock;
-$('#set-addmember').onclick=async()=>{
-  const alias=$('#set-alias').value.trim();
-  const pubkey=$('#set-newkey').value.trim();
-  if(!pubkey){toast('Paste a teammate age public key');return;}
-  try{await api('/api/add-member',{method:'POST',body:JSON.stringify({alias,pubkey})});
-    $('#set-alias').value='';$('#set-newkey').value='';
-    toast('Member added & vault re-encrypted');openSettings();
-  }catch(e){toast(e.message);}
-};
-$('#search').addEventListener('input',e=>{search=e.target.value.toLowerCase().trim();render();});
-$('#modal').addEventListener('click',e=>{if(e.target.id==='modal')closeModal();});
-$('#confirm').addEventListener('click',e=>{if(e.target.id==='confirm')closeConfirm();});
-$('#palette').addEventListener('click',e=>{if(e.target.id==='palette')closePalette();});
-$('#m_value').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey))saveModal();});
-
-// A pasted credential is stored byte for byte. Showing its length and flagging
-// edge whitespace makes "I copied the wrong string off the page" visible now,
-// rather than as an unexplained 401 from the provider days later.
-function valueShape(){
-  const el=$('#m_value'),out=$('#m_value_shape'),v=el.value;
-  if(v===''){out.textContent='';out.classList.remove('warn');return;}
-  const bits=[v.length+' chars'];
-  if(/^[0-9a-f]+$/.test(v))bits.push('lowercase hex');
-  else if(/^[A-Za-z0-9_-]+$/.test(v))bits.push('url-safe base64');
-  else if(v.includes('\n'))bits.push(v.split('\n').length+' lines');
-  const edged=v!==v.trim();
-  if(edged)bits.push('⚠ leading/trailing whitespace — stored as-is');
-  out.textContent=bits.join(' · ');
-  out.classList.toggle('warn',edged);
+/* ---------- render ---------- */
+function render(){
+  writeHash();renderSidebar();
+  const main=$('#main');
+  if(S.view==='activity'){main.className='main';main.replaceChildren(renderActivity());return;}
+  if(S.view==='settings'){main.className='main';main.replaceChildren(renderSettings());return;}
+  if(S.sel&&!names().includes(S.sel))S.sel=null;
+  main.className='main'+((S.sel||S.mode!=='view')?' has-sel':'');
+  main.replaceChildren(renderList(),h('section',{class:'pane detail',id:'detail'}));
+  paintRows();renderDetail();
+  const cur=document.querySelector('.row[aria-selected="true"]');if(cur)cur.scrollIntoView({block:'nearest'});
 }
-$('#m_value').addEventListener('input',valueShape);
-$('#m_value').addEventListener('paste',()=>setTimeout(valueShape,0));
-$('#pq').addEventListener('input',e=>{palIdx=0;renderPalette(e.target.value);});
-$('#pq').addEventListener('keydown',e=>{
-  if(e.key==='ArrowDown'){e.preventDefault();palIdx=Math.min(PALF.length-1,palIdx+1);highlight();}
-  else if(e.key==='ArrowUp'){e.preventDefault();palIdx=Math.max(0,palIdx-1);highlight();}
-  else if(e.key==='Enter'){e.preventDefault();const c=PALF[palIdx];if(c){closePalette();c.run();}}
-});
-function typing(){return /(INPUT|TEXTAREA)/.test(document.activeElement.tagName);}
+async function load(keepMode){
+  S.data=await api('/api/list');
+  for(const n of Object.keys(S.open))if(!S.data.secrets.includes(n))forget(n);
+  if(S.project&&!(S.project in projects()))S.project=null;
+  const live=allTags();S.tags=new Set([...S.tags].filter(t=>t in live));
+  if(!keepMode)render();
+}
+async function boot(){
+  let st;
+  try{st=await api('/api/status');}catch(e){fail(e);return;}
+  if(st.key_locked){showGate();return;}
+  $('#gate').hidden=true;$('#app').hidden=false;
+  try{await load();}catch(e){fail(e);}
+}
+
+/* ---------- keyboard ---------- */
+const typing=()=>/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
 document.addEventListener('keydown',e=>{
-  if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='k'){
-    e.preventDefault();$('#palette').hidden?openPalette():closePalette();return;}
-  if(e.key==='Escape'){closeModal();closeConfirm();closePalette();return;}
-  if(typing())return;
-  if(e.key==='n'){e.preventDefault();openModal();}
+  const mod=e.metaKey||e.ctrlKey;
+  if(!$('#gate').hidden)return;
+  if(mod&&e.key.toLowerCase()==='k'){e.preventDefault();overlayDone?closeOverlay():palette();return;}
+  if(e.key==='Escape'){
+    if(overlayDone){closeOverlay();return;}
+    if(typing()&&document.activeElement.id==='search'){S.q='';document.activeElement.value='';document.activeElement.blur();paintRows();return;}
+    return;
+  }
+  if(overlayDone||typing()||S.view!=='secrets'||S.mode!=='view')return;
+  if(mod&&e.key.toLowerCase()==='c'&&S.sel&&!String(getSelection())){e.preventDefault();copyValue(S.sel);return;}
+  if(mod||e.altKey)return;
+  if(e.key==='n'){e.preventDefault();startNew();}
   else if(e.key==='/'){e.preventDefault();$('#search').focus();}
-  else if(e.key==='l'){lock();}
+  else if(e.key==='e'&&S.sel){e.preventDefault();startEdit(S.sel);}
+  else if(e.key===' '&&S.sel&&document.activeElement.tagName!=='BUTTON'){e.preventDefault();toggleValue(S.sel);}
+  else if(e.key==='ArrowDown'||e.key==='ArrowUp'||e.key==='j'||e.key==='k'){
+    const rows=[...document.querySelectorAll('.row')];if(!rows.length)return;e.preventDefault();
+    const i=rows.findIndex(r=>r.dataset.name===S.sel),down=e.key==='ArrowDown'||e.key==='j';
+    const next=rows[Math.max(0,Math.min(rows.length-1,i<0?0:i+(down?1:-1)))];
+    select(next.dataset.name);next.scrollIntoView({block:'nearest'});
+  }
 });
-// key-unlock screen
-$('#keyunlock-ok').onclick=submitKeyUnlock;
-$('#keypass').addEventListener('keydown',e=>{if(e.key==='Enter')submitKeyUnlock();});
-$('#keyprot-enable').onclick=async()=>{
-  const pw=$('#keyprot-pass').value;
-  if(pw.length<6){toast('Passphrase too short (min 6)');return;}
-  try{await api('/api/protect-key',{method:'POST',body:JSON.stringify({passphrase:pw})});
-    $('#keyprot-pass').value='';toast('Vault key encrypted');openSettings();}catch(e){toast(e.message);}
-};
-$('#keyprot-disable').onclick=async()=>{
-  const pw=$('#keyprot-disable-pass').value;
-  if(!pw){toast('Enter your passphrase to confirm');return;}
-  try{await api('/api/unprotect-key',{method:'POST',body:JSON.stringify({passphrase:pw})});
-    $('#keyprot-disable-pass').value='';toast('Protection removed');openSettings();}catch(e){toast(e.message);}
-};
-boot();
+
+readHash();boot();
 </script>
 </body></html>
 """
+# <<< GUI-END
 
 
 # --------------------------------------------------------------------------- #
@@ -3552,6 +3709,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "on stdin instead.")
     s.set_defaults(func=cmd_set)
 
+    s = sub.add_parser("mv", help="rename a secret or move it to another project")
+    s.add_argument("old", metavar="NAME")
+    s.add_argument("new", metavar="NEW_NAME")
+    s.set_defaults(func=cmd_mv)
+
     s = sub.add_parser("rm", help="remove a secret")
     s.add_argument("name", nargs="+", metavar="NAME",
                    help="secret name; case and separators (/ . _ - space) are ignored")
@@ -3616,6 +3778,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main():
+    if len(sys.argv) > 2 and sys.argv[1] == "_age-pass":     # internal helper
+        sys.exit(_age_pass_child(sys.argv[2:]))
     args = build_parser().parse_args()
     try:
         args.func(args)

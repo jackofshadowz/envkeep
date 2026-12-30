@@ -39,14 +39,14 @@ So you can just tell your coding agent:
 | | |
 |---|---|
 | 🔐 **Encrypted at rest** | An [age](https://github.com/FiloSottile/age)-encrypted `vault.age` — only ciphertext ever hits disk or git. |
-| 🖥️ **Native macOS app** | A real Swift / WKWebView window (not a browser tab) with its own Dock icon and menus. |
+| 🖥️ **Native macOS app** | A real Swift / WKWebView window (not a browser tab) with its own Dock icon and menus. List on the left, the selected secret on the right, light and dark. |
 | ⌨️ **CLI for agents** | `envkeep get NAME` prints one value; `envkeep env project` loads a whole project. |
 | 🗂️ **Projects & folders** | Organise secrets as `project/KEY`; the GUI groups them, the CLI dumps them. |
 | 🏷️ **Tags** | Label secrets (`prod`, `db`, …) across projects; filter by tag in the app or `envkeep list --tag prod`. |
-| 🧭 **Command palette** | ⌘K to jump to any project, secret, or action. Plus `n`, `/`, `l` shortcuts. |
+| 🧭 **Keyboard first** | ⌘K to jump to any project, secret, or action. Arrow keys move through the list, Space reveals, ⌘C copies. |
 | ⛔ **Decrypt-on-demand** | No plaintext cache by default; optional Keychain cache + one-click **Lock**. |
 | 📥 **Import** | `envkeep import ./my-app` scans `.env` files and pulls them in (dry-run first). |
-| 📜 **Audit log** | Every read/write is logged — names only, never values. |
+| 📜 **Audit log** | Every read/write is logged — names only, never values. Browse it in the app under Activity. |
 | 👥 **Team-ready** | Share the encrypted vault via a private git repo; add members by public key. |
 | 🪶 **Zero dependencies** | Pure Python 3 stdlib + `age`. No pip, no server, no database. |
 
@@ -140,6 +140,7 @@ envkeep list [project] [--tag prod]      # names only (filter by tag, repeatable
 envkeep folders                          # list projects
 envkeep env  my-app [--dotenv]           # export lines (or .env format)
 envkeep import ./path [--apply]          # scan .env files (dry-run by default)
+envkeep mv   my-app/STRIPE_KEY billing/STRIPE_KEY   # rename / move to another project
 envkeep rm   my-app/STRIPE_KEY
 
 # metadata (stored with the secret, never injected by `env`)
@@ -166,7 +167,7 @@ envkeep config log on|off                # access log
 envkeep log [--tail N]                   # show the access log
 ```
 
-GUI shortcuts: **⌘K** palette · **n** new · **/** search · **l** lock · **Esc** close · **⌘↵** save.
+App shortcuts: **⌘K** palette, **/** search, **↑ ↓** move through the list, **Space** reveal or hide, **⌘C** copy the value, **e** edit, **n** new, **⌘↵** save, **Esc** close.
 
 ## 👥 Sharing with a team
 
@@ -204,11 +205,12 @@ One-click presets in Settings:
 - **Lock** (`envkeep lock`, or the app button) — immediately re-locks every enabled gate + purges the cache. With **no** gate enabled it only purges the cache (the app warns you).
 
 ### At-rest key protection
-- **Passphrase-encrypted key** (`envkeep protect-key`, or Settings → Vault key encryption) — encrypts your age identity itself (openssl AES-256 + PBKDF2). The plaintext key file is removed, so a **stolen key file is useless**. Unlock once per session (`envkeep unlock` or the app's unlock screen). ⚠ No recovery if you forget the passphrase.
+- **Passphrase-encrypted key** (`envkeep protect-key`, or Settings → Passphrase on your key) — encrypts your age identity itself with `age -p` (scrypt, authenticated), so a wrong passphrase or a tampered file is an error, never garbage. The plaintext key file is removed, so a **stolen key file is useless**. Unlock once per session (`envkeep unlock` or the app's unlock screen). The file is standard age: `age -d ~/.config/envkeep/identity.enc` opens it without Envkeep. Key files protected by 1.0 (openssl AES-CBC) still unlock and are upgraded the first time they do. ⚠ No recovery if you forget the passphrase.
 
 ### Other
 - **Clipboard auto-clear** — copied secret *values* are wiped from the pasteboard ~45s later (native app).
-- **Audit log** — every read/write is appended to `~/.config/envkeep/access.log` (names + actions, **never values**).
+- **Audit log** — every read/write is appended to `~/.config/envkeep/access.log` (names + actions, **never values**). Browse it in the app under **Activity**.
+- **Revealed values hide themselves** — a value shown in the app is masked again after a minute.
 
 ### Honest caveats
 - Only **ciphertext** is ever stored or pushed — a stolen repo / laptop-at-rest exposes nothing.
@@ -217,6 +219,20 @@ One-click presets in Settings:
 - Removing a member re-encrypts going forward — **rotate** anything they knew.
 - Back up your key/passphrase (e.g. a password manager); lose them and you lose access.
 - Lightweight by design — **not** a replacement for HashiCorp Vault / an HSM.
+
+## 🧪 Development
+
+`envkeep` ships as one stdlib-only file, so the app's page is embedded in it. Edit the
+source and rebuild:
+
+```bash
+$EDITOR gui/index.html            # the app's page (HTML, CSS, JS)
+python3 scripts/build.py          # embed it into ./envkeep
+python3 -m unittest discover tests   # end-to-end tests, throwaway vaults only
+```
+
+CI fails if `envkeep` and `gui/index.html` drift apart. To run the Mac app against a
+working copy: `ENVKEEP_BIN="$PWD/envkeep" ./Envkeep.app/Contents/MacOS/Envkeep`.
 
 ## 📦 Requirements
 

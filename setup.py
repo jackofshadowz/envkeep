@@ -6,7 +6,7 @@ readme = Path(__file__).parent / "README.md"
 
 setup(
     name="envkeep",
-    version="1.0.0",
+    version="1.1.0",
     description="Secure, age-encrypted ENV-secret manager with a CLI for AI coding agents",
     long_description=readme.read_text(encoding="utf-8") if readme.exists() else "",
     long_description_content_type="text/markdown",

@@ -1,0 +1,1079 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Envkeep</title>
+<style>
+  /* Envkeep's page. Source of truth: gui/index.html — `python3 scripts/build.py`
+     embeds it into the single-file `envkeep` script. */
+  :root{
+    --paper:#f3f4f1; --surface:#ffffff; --raised:#ffffff; --sunk:#eceee9;
+    --ink:#15181a; --ink-2:#4b5156; --muted:#6f767b; --line:#e1e4de; --line-2:#cfd3cc;
+    --brand:#7fee64; --brand-ink:#12301a; --accent:#1c6b2b; --accent-wash:#e6f8df;
+    --accent-line:#bfe9b1;
+    --danger:#c4322f; --danger-wash:#fbeceb; --danger-line:#efc4c2;
+    --warn:#9a5b06; --warn-wash:#fdf3df;
+    --focus:0 0 0 3px rgba(79,190,62,.38);
+    --shadow:0 1px 2px rgba(20,24,26,.06), 0 18px 44px rgba(20,24,26,.14);
+    --mono:"SF Mono",ui-monospace,"JetBrains Mono",Menlo,monospace;
+    --sans:-apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,"Segoe UI",sans-serif;
+    --chrome:0px;              /* height the native title bar takes from the page */
+  }
+  :root[data-theme="dark"]{
+    --paper:#191b1d; --surface:#1f2224; --raised:#272b2d; --sunk:#141617;
+    --ink:#eceeea; --ink-2:#c2c7c3; --muted:#8e959a; --line:#2e3235; --line-2:#3c4145;
+    --accent:#86ee6c; --accent-wash:#1d3320; --accent-line:#2f5a31;
+    --danger:#ff7a73; --danger-wash:#3a1f1e; --danger-line:#6b302d;
+    --warn:#f0b24c; --warn-wash:#33290f;
+    --focus:0 0 0 3px rgba(127,238,100,.32);
+    --shadow:0 1px 2px rgba(0,0,0,.4), 0 18px 44px rgba(0,0,0,.5);
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;background:var(--paper);color:var(--ink);font:13.5px/1.5 var(--sans);
+       -webkit-font-smoothing:antialiased;overflow:hidden}
+  button,input,textarea,select{font:inherit;color:inherit}
+  button{cursor:pointer}
+  [hidden]{display:none !important}
+  ::selection{background:var(--brand);color:var(--brand-ink)}
+  :focus{outline:none}
+  :focus-visible{box-shadow:var(--focus);border-radius:7px}
+  .mono{font-family:var(--mono)}
+  .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
+  svg{flex:none}
+
+  /* ---------- frame ---------- */
+  .app{display:grid;grid-template-columns:212px minmax(0,1fr);height:100vh}
+  .sidebar{display:flex;flex-direction:column;min-height:0;background:var(--paper);
+       border-right:1px solid var(--line);padding-top:var(--chrome)}
+  .brand{display:flex;align-items:center;gap:9px;padding:14px 16px 10px;font-weight:650;
+       font-size:14px;letter-spacing:-.015em}
+  .brand i{width:22px;height:22px;border-radius:6px;background:var(--brand);
+       display:grid;place-items:center;color:var(--brand-ink)}
+  .nav{flex:1;overflow-y:auto;padding:4px 8px 10px}
+  .nav h2{margin:16px 8px 4px;font-size:11.5px;font-weight:600;color:var(--muted)}
+  .nav-item{display:flex;align-items:center;gap:8px;width:100%;border:0;background:none;
+       text-align:left;padding:5px 8px;border-radius:7px;color:var(--ink-2);font-size:13px}
+  .nav-item:hover{background:var(--sunk);color:var(--ink)}
+  .nav-item[aria-current="true"]{background:var(--surface);color:var(--ink);font-weight:600;
+       box-shadow:0 0 0 1px var(--line)}
+  .nav-item .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .nav-item .ct{font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .nav-item svg{color:var(--muted)}
+  .nav-item[aria-current="true"] svg{color:var(--accent)}
+  .side-foot{border-top:1px solid var(--line);padding:8px}
+  .side-foot .who{padding:6px 8px 2px;font-size:11.5px;color:var(--muted)}
+
+  .main{min-width:0;min-height:0;display:flex;background:var(--surface)}
+  .pane{min-width:0;min-height:0;display:flex;flex-direction:column}
+  .pane-head{display:flex;align-items:center;gap:10px;min-height:52px;
+       padding:calc(10px + var(--chrome)) 16px 10px;border-bottom:1px solid var(--line)}
+  .pane-head h1{margin:0;font-size:15px;font-weight:650;letter-spacing:-.015em;
+       min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pane-head .sub{color:var(--muted);font-size:12.5px;white-space:nowrap}
+  .pane-body{flex:1;min-height:0;overflow-y:auto}
+  .grow{flex:1}
+
+  /* ---------- controls ---------- */
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;
+       border:1px solid var(--line-2);background:var(--raised);border-radius:8px;
+       padding:6px 11px;font-size:13px;font-weight:550;line-height:1.3}
+  .btn:hover{border-color:var(--muted)}
+  .btn:active{transform:translateY(.5px)}
+  .btn.primary{background:var(--brand);border-color:transparent;color:var(--brand-ink);font-weight:650}
+  .btn.primary:hover{filter:brightness(.95)}
+  .btn.danger{color:var(--danger);border-color:var(--danger-line)}
+  .btn.danger:hover{background:var(--danger-wash)}
+  .btn.quiet{border-color:transparent;background:none;color:var(--ink-2)}
+  .btn.quiet:hover{background:var(--sunk);color:var(--ink)}
+  .btn.sm{padding:4px 8px;font-size:12px;border-radius:7px}
+  .btn[disabled]{opacity:.5;cursor:default}
+  .icon{display:grid;place-items:center;width:28px;height:28px;border:0;background:none;
+       border-radius:7px;color:var(--muted)}
+  .icon:hover{background:var(--sunk);color:var(--ink)}
+  .icon.danger:hover{background:var(--danger-wash);color:var(--danger)}
+  .field,.area{width:100%;border:1px solid var(--line-2);background:var(--surface);
+       border-radius:8px;padding:7px 10px;font-size:13px}
+  .field:focus,.area:focus{border-color:var(--accent);box-shadow:var(--focus)}
+  .field::placeholder,.area::placeholder{color:var(--muted);opacity:.8}
+  .area{resize:vertical;min-height:70px;line-height:1.5;display:block}
+  .field.mono,.area.mono{font-size:12.5px}
+  kbd{font:600 10.5px/1 var(--mono);color:var(--muted);border:1px solid var(--line-2);
+       border-bottom-width:2px;border-radius:5px;padding:3px 5px 2px;background:var(--surface)}
+  .chip{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;line-height:1.5;
+       padding:0 7px;border-radius:20px;border:1px solid var(--line);color:var(--ink-2);
+       background:var(--sunk);white-space:nowrap}
+  button.chip:hover{border-color:var(--accent-line);color:var(--ink)}
+  .chip.on{background:var(--accent-wash);border-color:var(--accent-line);color:var(--accent)}
+
+  /* ---------- list pane ---------- */
+  .list{width:340px;flex:none;border-right:1px solid var(--line);background:var(--surface)}
+  .search{position:relative;flex:1;min-width:0}
+  .search svg{position:absolute;left:9px;top:50%;transform:translateY(-50%);color:var(--muted);
+       pointer-events:none}
+  .search .field{padding-left:30px;padding-right:30px;background:var(--paper)}
+  .search kbd{position:absolute;right:8px;top:50%;transform:translateY(-50%)}
+  .scope{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 16px;
+       border-bottom:1px solid var(--line);font-size:12.5px;color:var(--muted)}
+  .scope b{color:var(--ink);font-weight:600}
+  .group{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:8px;
+       padding:6px 16px;background:var(--paper);border-bottom:1px solid var(--line);
+       font:600 12px var(--mono);color:var(--ink-2)}
+  .group .ct{font-family:var(--sans);font-weight:500;color:var(--muted)}
+  .row{display:flex;align-items:center;gap:8px;width:100%;border:0;background:none;
+       text-align:left;padding:9px 12px 9px 16px;border-bottom:1px solid var(--line);
+       border-left:3px solid transparent}
+  .row:hover{background:var(--paper)}
+  .row[aria-selected="true"]{background:var(--accent-wash);border-left-color:var(--brand)}
+  .row .txt{flex:1;min-width:0}
+  .row .key{font:600 12.5px var(--mono);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .row .meta{display:flex;align-items:center;gap:5px;margin-top:3px;min-height:18px;
+       font-size:11.5px;color:var(--muted);overflow:hidden;white-space:nowrap}
+  .row .quick{opacity:0}
+  .row:hover .quick,.row:focus-within .quick,.row[aria-selected="true"] .quick{opacity:1}
+  .blank{padding:44px 24px;text-align:center;color:var(--muted)}
+  .blank strong{display:block;color:var(--ink);font-size:14px;font-weight:600;margin-bottom:4px}
+  .blank .btn{margin-top:14px}
+  .blank code{font:12px var(--mono);background:var(--sunk);padding:2px 6px;border-radius:5px;
+       color:var(--ink-2)}
+
+  /* ---------- detail pane ---------- */
+  .detail{flex:1;background:var(--surface)}
+  .detail .pane-body{padding:22px 26px 60px}
+  .wrap{max-width:640px}
+  .path{font:12.5px var(--mono);color:var(--muted);margin-bottom:2px}
+  .title{font:650 21px/1.25 var(--mono);letter-spacing:-.02em;margin:0 0 10px;
+       overflow-wrap:anywhere}
+  .tags{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:18px}
+  .sect{margin-top:24px}
+  .sect > h3{margin:0 0 8px;font-size:12.5px;font-weight:600;color:var(--muted)}
+
+  /* the value strip — the one loud element */
+  .strip{border:1px solid var(--line-2);border-radius:11px;background:var(--paper);overflow:hidden}
+  .strip-top{display:flex;align-items:flex-start;gap:8px;padding:12px 10px 12px 14px}
+  .strip-val{flex:1;min-width:0;font:13px/1.6 var(--mono);color:var(--muted);
+       overflow-wrap:anywhere;white-space:pre-wrap;max-height:220px;overflow-y:auto;
+       padding-top:2px;letter-spacing:.02em}
+  .strip.open{border-color:var(--accent-line);background:var(--surface)}
+  .strip.open .strip-val{color:var(--ink);letter-spacing:0;user-select:all}
+  .strip-foot{display:flex;align-items:center;gap:10px;padding:7px 14px;font-size:11.5px;
+       color:var(--muted);border-top:1px solid var(--line)}
+  .strip-foot .shape{font-family:var(--mono);flex:1;min-width:0;overflow:hidden;
+       text-overflow:ellipsis;white-space:nowrap}
+  .fuse{height:2px;background:var(--brand);transform-origin:left;
+       animation:fuse linear forwards}
+  @keyframes fuse{from{transform:scaleX(1)}to{transform:scaleX(0)}}
+
+  .kv{border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  .kv-row{display:flex;align-items:center;gap:8px;padding:6px 6px 6px 12px;
+       border-top:1px solid var(--line);min-height:40px}
+  .kv-row:first-child{border-top:0}
+  .kv-row .k{width:130px;flex:none;font:600 12px var(--mono);color:var(--ink-2);
+       overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .kv-row .v{flex:1;min-width:0;font:12.5px var(--mono);overflow:hidden;text-overflow:ellipsis;
+       white-space:nowrap;color:var(--muted)}
+  .kv-row .v.open{color:var(--ink);user-select:all}
+  .cmd{display:flex;align-items:center;gap:8px;padding:6px 6px 6px 12px;
+       border-top:1px solid var(--line);min-height:40px}
+  .cmd:first-child{border-top:0}
+  .cmd .what{width:130px;flex:none;font-size:12.5px;color:var(--ink-2)}
+  .cmd code{flex:1;min-width:0;font:12px var(--mono);overflow:hidden;text-overflow:ellipsis;
+       white-space:nowrap}
+  .notes{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink-2);margin:0}
+  .hint{font-size:12px;color:var(--muted);margin:6px 0 0}
+  .hint.warn{color:var(--warn);font-weight:600}
+
+  /* edit form */
+  .form label{display:block;font-size:12.5px;font-weight:600;color:var(--ink-2);margin:16px 0 5px}
+  .form label small{font-weight:400;color:var(--muted);font-size:12px}
+  .two{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:10px}
+  .frow{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr) 28px;gap:6px;margin-bottom:6px}
+  .form-actions{display:flex;gap:8px;align-items:center;margin-top:24px;padding-top:16px;
+       border-top:1px solid var(--line)}
+
+  /* ---------- activity ---------- */
+  .page{flex:1}
+  .page .pane-body{padding:8px 26px 60px}
+  .log{width:100%;border-collapse:collapse;font-size:12.5px;max-width:860px}
+  .log td{padding:7px 10px 7px 0;border-bottom:1px solid var(--line);vertical-align:baseline}
+  .log .day td{padding-top:20px;font-weight:600;color:var(--ink);border-bottom-color:var(--line-2)}
+  .log .t{width:70px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .log .a{width:130px}
+  .log .src{width:60px;color:var(--muted);text-align:right}
+  .log .n{font-family:var(--mono);overflow-wrap:anywhere}
+  .log button.n{border:0;background:none;padding:0;text-align:left;color:var(--accent)}
+  .log button.n:hover{text-decoration:underline}
+  .act{display:inline-block;padding:0 7px;border-radius:5px;background:var(--sunk);color:var(--ink-2)}
+  .act.w{background:var(--accent-wash);color:var(--accent)}
+  .act.d{background:var(--danger-wash);color:var(--danger)}
+
+  /* ---------- settings ---------- */
+  .settings{max-width:680px;padding-top:6px}
+  .settings section{padding:22px 0;border-bottom:1px solid var(--line)}
+  .settings section:last-child{border-bottom:0}
+  .settings h2{margin:0 0 4px;font-size:14px;font-weight:650}
+  .settings h2 .state{font-weight:500;font-size:12px;margin-left:8px;color:var(--muted)}
+  .settings h2 .state.on{color:var(--accent)}
+  .settings p.lede{margin:0 0 12px;color:var(--muted);max-width:60ch}
+  .opt{display:flex;align-items:center;gap:16px;padding:10px 0;border-top:1px solid var(--line)}
+  .opt:first-of-type{border-top:0}
+  .opt > div:first-child{flex:1;min-width:0}
+  .opt b{font-weight:600;display:block}
+  .opt span.help{color:var(--muted);font-size:12.5px}
+  .seg{display:inline-flex;border:1px solid var(--line-2);border-radius:8px;overflow:hidden;flex:none}
+  .seg button{border:0;border-left:1px solid var(--line-2);background:var(--raised);
+       padding:5px 11px;font-size:12.5px;font-weight:550;color:var(--ink-2)}
+  .seg button:first-child{border-left:0}
+  .seg button[aria-pressed="true"]{background:var(--accent-wash);color:var(--accent)}
+  .num{width:66px;text-align:right;font-family:var(--mono)}
+  .switch{position:relative;width:38px;height:22px;flex:none}
+  .switch input{position:absolute;inset:0;opacity:0;margin:0;cursor:pointer}
+  .switch span{position:absolute;inset:0;background:var(--line-2);border-radius:22px;
+       pointer-events:none;transition:background .15s}
+  .switch span:before{content:"";position:absolute;width:16px;height:16px;left:3px;top:3px;
+       border-radius:50%;background:#fff;transition:transform .15s;box-shadow:0 1px 2px rgba(0,0,0,.25)}
+  .switch input:checked + span{background:var(--brand)}
+  .switch input:checked + span:before{transform:translateX(16px)}
+  .switch input:focus-visible + span{box-shadow:var(--focus)}
+  .inline{display:flex;gap:8px;align-items:center;margin-top:10px}
+  .inline .field{flex:1;min-width:0}
+
+  /* ---------- lock screen ---------- */
+  .gate{position:fixed;inset:0;z-index:40;background:var(--paper);display:grid;place-items:center;
+       padding:24px}
+  .gate form{width:320px;max-width:100%;text-align:center}
+  .gate .seal{width:56px;height:56px;border-radius:15px;background:var(--brand);color:var(--brand-ink);
+       display:grid;place-items:center;margin:0 auto 18px}
+  .gate h1{margin:0 0 6px;font-size:19px;font-weight:650;letter-spacing:-.02em}
+  .gate p{margin:0 0 18px;color:var(--muted)}
+  .gate .field{text-align:center;padding:9px 12px;margin-bottom:10px}
+  .gate .btn{width:100%;padding:8px}
+  .gate .err{color:var(--danger);min-height:20px;margin:10px 0 0;font-size:12.5px}
+
+  /* ---------- overlays ---------- */
+  .veil{position:fixed;inset:0;z-index:60;background:rgba(15,18,19,.38);display:grid;
+       place-items:center;padding:20px;animation:fade .12s ease}
+  @keyframes fade{from{opacity:0}}
+  .dialog{width:400px;max-width:100%;background:var(--raised);border:1px solid var(--line);
+       border-radius:14px;box-shadow:var(--shadow);padding:20px}
+  .dialog h2{margin:0 0 8px;font-size:15.5px;font-weight:650}
+  .dialog p{margin:0;color:var(--ink-2);overflow-wrap:anywhere}
+  .dialog p b{font-family:var(--mono);font-weight:600;color:var(--ink)}
+  .dialog .field{margin-top:14px}
+  .dialog .code{text-align:center;font:600 22px var(--mono);letter-spacing:.3em}
+  .dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+  .palette{align-items:start;padding-top:12vh}
+  .palette .panel{width:560px;max-width:100%;background:var(--raised);border:1px solid var(--line);
+       border-radius:13px;box-shadow:var(--shadow);overflow:hidden}
+  .palette input{width:100%;border:0;border-bottom:1px solid var(--line);background:none;
+       padding:14px 16px;font-size:15px}
+  .palette .results{max-height:52vh;overflow-y:auto;padding:6px}
+  .palette .o{display:flex;align-items:center;gap:10px;padding:8px 10px;border-radius:8px}
+  .palette .o[aria-selected="true"]{background:var(--accent-wash)}
+  .palette .o .l{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .palette .o .l b{font:600 12.5px var(--mono)}
+  .palette .o .kind{font-size:11.5px;color:var(--muted)}
+  .palette .none{padding:22px;text-align:center;color:var(--muted)}
+  .toast{position:fixed;left:50%;bottom:22px;z-index:80;transform:translate(-50%,10px);
+       max-width:min(560px,90vw);display:flex;align-items:flex-start;gap:9px;
+       background:var(--ink);color:var(--paper);padding:9px 14px;border-radius:10px;
+       box-shadow:var(--shadow);font-size:13px;opacity:0;pointer-events:none;
+       transition:opacity .16s,transform .16s}
+  .toast.show{opacity:1;transform:translate(-50%,0)}
+  .toast svg{margin-top:2px;color:var(--brand)}
+  .toast.bad svg{color:#ff8f88}
+  .toast.warn svg{color:#f3bd5d}
+  .toast code{font:12px var(--mono);opacity:.8;overflow-wrap:anywhere}
+
+  /* ---------- small windows ---------- */
+  @media (max-width:1020px){
+    .list{width:auto;flex:1;border-right:0}
+    .main.has-sel .list{display:none}
+    .main:not(.has-sel) .detail{display:none}
+  }
+  @media (min-width:1021px){.back{display:none}}
+  @media (max-width:540px){
+    .app{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}
+    .sidebar{border-right:0;border-bottom:1px solid var(--line)}
+    .brand,.nav h2,.side-foot .who{display:none}
+    .nav{display:flex;gap:4px;overflow-x:auto;padding:8px}
+    .nav-item{width:auto;flex:none}
+    .side-foot{display:flex;border-top:0;padding:0 8px 8px;gap:4px}
+    .side-foot .nav-item{width:auto}
+  }
+  @media (prefers-reduced-motion:reduce){*{animation-duration:.01ms !important;transition:none !important}
+    .fuse{animation:none;transform:scaleX(1)}}
+</style></head>
+<body>
+<div class="app" id="app" hidden>
+  <aside class="sidebar">
+    <div class="brand"><i><svg width="12" height="12" viewBox="0 0 12 12"><path d="M6 0l6 6-6 6-6-6z" fill="currentColor"/></svg></i>Envkeep</div>
+    <nav class="nav" id="nav" aria-label="Vault"></nav>
+    <div class="side-foot" id="sideFoot"></div>
+  </aside>
+  <main class="main" id="main"></main>
+</div>
+
+<div class="gate" id="gate" hidden>
+  <form id="gateForm" autocomplete="off">
+    <div class="seal"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg></div>
+    <h1>The vault is locked</h1>
+    <p>Enter the passphrase for your vault key. It stays unlocked for <span id="gateMins">15</span> minutes.</p>
+    <label class="sr" for="gatePass">Passphrase</label>
+    <input class="field" id="gatePass" type="password" placeholder="Passphrase" autocomplete="current-password">
+    <button class="btn primary" id="gateBtn">Unlock</button>
+    <div class="err" id="gateErr" role="alert"></div>
+  </form>
+</div>
+
+<div id="overlay"></div>
+<div class="toast" id="toast" role="status"></div>
+
+<script>
+"use strict";
+const TOKEN="__TOKEN__";
+const NATIVE=!!(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.copyText);
+const HIDE_AFTER=60;                       // seconds a revealed value stays on screen
+const $=s=>document.querySelector(s);
+
+/* ---------- tiny DOM helper: text is always text, never markup ---------- */
+function h(tag,props,...kids){
+  const e=document.createElement(tag);
+  for(const k in (props||{})){const v=props[k];
+    if(v==null||v===false)continue;
+    if(k==='class')e.className=v;
+    else if(k==='html')e.innerHTML=v;               // only ever static icon markup
+    else if(k.startsWith('on'))e.addEventListener(k.slice(2),v);
+    else if(k in e&&k!=='list')e[k]=v;
+    else e.setAttribute(k,v===true?'':v);}
+  for(const kid of kids.flat()){if(kid==null||kid===false)continue;
+    e.append(kid.nodeType?kid:document.createTextNode(String(kid)));}
+  return e;
+}
+const svg=(d,size)=>'<svg width="'+(size||15)+'" height="'+(size||15)+'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">'+d+'</svg>';
+const I={
+  all:svg('<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/>'),
+  folder:svg('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>'),
+  tag:svg('<path d="M3 12V4h8l10 10-8 8z"/><circle cx="7.5" cy="8.5" r="1"/>'),
+  clock:svg('<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>'),
+  gear:svg('<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1 7 17M17 7l2.1-2.1"/>'),
+  lock:svg('<rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>'),
+  search:svg('<circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/>'),
+  plus:svg('<path d="M12 5v14M5 12h14"/>'),
+  eye:svg('<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>'),
+  eyeoff:svg('<path d="M10.7 5.1A10.6 10.6 0 0 1 12 5c6.5 0 10 7 10 7a18 18 0 0 1-2.4 3.3M6.6 6.6A18 18 0 0 0 2 12s3.5 7 10 7a10.6 10.6 0 0 0 4.5-1M3 3l18 18"/>'),
+  copy:svg('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>'),
+  edit:svg('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>'),
+  trash:svg('<path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>'),
+  x:svg('<path d="M6 6l12 12M18 6 6 18"/>'),
+  back:svg('<path d="m15 18-6-6 6-6"/>'),
+  ok:svg('<path d="m5 12 5 5 9-10"/>'),
+  bad:svg('<circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5v.5"/>'),
+  note:svg('<path d="M5 4h14v16H5zM9 9h6M9 13h6"/>',13),
+  rows:svg('<path d="M4 7h16M4 12h16M4 17h10"/>',13),
+};
+
+/* ---------- state ---------- */
+const S={
+  view:'secrets',          // secrets | activity | settings
+  project:null,            // null = all projects, '' = no project
+  tags:new Set(),          // a secret must carry all of these
+  q:'',
+  sel:null,                // selected secret (full name)
+  mode:'view',             // view | edit | new
+  data:null,               // /api/list
+  open:{},                 // name -> {d:reveal payload, value:bool, fields:{k:bool}, until:ms, timer}
+  settings:null, log:null, totpSetup:null,
+};
+let bioUntil=0;
+
+/* ---------- theme ---------- */
+function applyTheme(){
+  const forced=new URLSearchParams(location.search).get('theme');
+  const pref=forced||localStorage.getItem('envkeep-theme')||'auto';
+  const dark=pref==='dark'||(pref==='auto'&&matchMedia('(prefers-color-scheme:dark)').matches);
+  document.documentElement.dataset.theme=dark?'dark':'light';
+}
+matchMedia('(prefers-color-scheme:dark)').addEventListener('change',applyTheme);
+applyTheme();
+if(NATIVE)document.documentElement.style.setProperty('--chrome','28px');
+
+/* ---------- server ---------- */
+async function api(path,body){
+  const opts={headers:{'X-Auth':TOKEN,'Content-Type':'application/json'}};
+  if(body!==undefined){opts.method='POST';opts.body=JSON.stringify(body);}
+  let r,j;
+  try{r=await fetch(path,opts);j=await r.json();}
+  catch(e){throw new Error('Envkeep stopped responding. Reopen the app, or rerun `envkeep gui`.');}
+  if(!r.ok){
+    if(j.error==='key_locked'){showGate();}
+    const err=new Error(j.error==='key_locked'?'The vault is locked':(j.error||'Request failed'));
+    err.code=j.error;throw err;
+  }
+  return j;
+}
+function toast(msg,kind,code){
+  const t=$('#toast');t.className='toast show'+(kind?' '+kind:'');
+  t.replaceChildren(h('span',{html:kind==='bad'||kind==='warn'?I.bad:I.ok}),
+    h('span',null,msg,code?[' ',h('code',null,code)]:null));
+  clearTimeout(toast.t);toast.t=setTimeout(()=>t.classList.remove('show'),kind?5200:2200);
+}
+const fail=e=>{if(e&&e.code!=='key_locked'&&e.message!=='cancelled')toast(e.message,'bad');};
+
+async function copy(text,label,secret){
+  const mh=NATIVE&&window.webkit.messageHandlers;
+  if(mh&&secret&&mh.copySecret){mh.copySecret.postMessage(text);return toast(label+' — the clipboard clears in 45 seconds');}
+  if(mh){mh.copyText.postMessage(text);return toast(label);}
+  let ok=false;
+  try{await navigator.clipboard.writeText(text);ok=true;}catch(e){}
+  if(!ok){const ta=h('textarea',{value:text,style:'position:fixed;opacity:0'});
+    document.body.append(ta);ta.select();
+    try{ok=document.execCommand('copy');}catch(e){}ta.remove();}
+  ok?toast(label):toast('Could not reach the clipboard','bad');
+}
+
+/* ---------- names ---------- */
+const folderOf=n=>{const i=n.lastIndexOf('/');return i>=0?n.slice(0,i):'';};
+const keyOf=n=>{const i=n.lastIndexOf('/');return i>=0?n.slice(i+1):n;};
+const envName=n=>keyOf(n).toUpperCase().replace(/[^A-Z0-9]/g,'_');
+const shq=s=>/^[A-Za-z0-9_\/.:@-]+$/.test(s)?s:"'"+s.replace(/'/g,"'\\''")+"'";
+const getCmd=n=>'envkeep get '+shq(n);
+const exportCmd=n=>'export '+envName(n)+'="$('+getCmd(n)+')"';
+const plural=(n,w)=>n+' '+w+(n===1?'':'s');
+const names=()=>S.data?S.data.secrets:[];
+const tagsOf=n=>(S.data&&S.data.tags[n])||[];
+const metaOf=n=>(S.data&&S.data.meta&&S.data.meta[n])||{fields:[],notes:''};
+function projects(){const m={};for(const n of names()){const f=folderOf(n);m[f]=(m[f]||0)+1;}return m;}
+function allTags(){const m={};for(const n of names())for(const t of tagsOf(n))m[t]=(m[t]||0)+1;return m;}
+function visible(){
+  const q=S.q.toLowerCase();
+  return names().filter(n=>
+    (S.project==null||folderOf(n)===S.project)
+    &&[...S.tags].every(t=>tagsOf(n).includes(t))
+    &&(!q||n.toLowerCase().includes(q)||tagsOf(n).some(t=>t.includes(q))
+       ||metaOf(n).fields.some(f=>f.toLowerCase().includes(q))));
+}
+
+/* ---------- gates: Touch ID (native), 2FA code (server), passphrase (lock screen) ---------- */
+async function touch(reason){
+  const mh=NATIVE&&window.webkit.messageHandlers;
+  if(!S.data||!S.data.touchid||!(mh&&mh.auth))return true;
+  if(Date.now()<bioUntil)return true;
+  try{const ok=!!(await mh.auth.postMessage(reason));
+    if(ok)bioUntil=Date.now()+(S.data.unlock_minutes||15)*60000;return ok;}
+  catch(e){return false;}
+}
+async function fetchSecret(name,reason){
+  if(!await touch(reason+' '+keyOf(name)))throw new Error('Touch ID is required to '+reason+' a value');
+  const url='/api/reveal?name='+encodeURIComponent(name);
+  try{return await api(url);}
+  catch(e){
+    if(e.code!=='locked')throw e;
+    const code=await askCode('Enter your authenticator code','Values stay locked until you enter the 6-digit code from your authenticator app.','Unlock');
+    if(code==null)throw new Error('cancelled');
+    await api('/api/totp/unlock',{code});
+    return await api(url);
+  }
+}
+async function opened(name,reason){            // reveal payload, fetched once per window
+  let o=S.open[name];
+  if(!o){o=S.open[name]={d:await fetchSecret(name,reason),value:false,fields:{}};}
+  clearTimeout(o.timer);o.until=Date.now()+HIDE_AFTER*1000;
+  o.timer=setTimeout(()=>{delete S.open[name];if(S.sel===name&&S.mode==='view')renderDetail();},HIDE_AFTER*1000);
+  return o;
+}
+function forget(name){const o=S.open[name];if(o){clearTimeout(o.timer);delete S.open[name];}}
+function forgetAll(){Object.keys(S.open).forEach(forget);}
+
+function showGate(){
+  $('#app').hidden=true;$('#gate').hidden=false;closeOverlay();forgetAll();
+  $('#gateErr').textContent='';setTimeout(()=>$('#gatePass').focus(),30);
+}
+$('#gateForm').addEventListener('submit',async e=>{
+  e.preventDefault();const btn=$('#gateBtn');btn.disabled=true;btn.textContent='Unlocking…';
+  try{await api('/api/unlock-key',{passphrase:$('#gatePass').value});
+    $('#gatePass').value='';$('#gate').hidden=true;await boot();}
+  catch(err){$('#gateErr').textContent=err.message==='wrong passphrase'
+    ?'That passphrase did not open the key. Try again.':err.message;$('#gatePass').select();}
+  btn.disabled=false;btn.textContent='Unlock';
+});
+
+/* ---------- overlays ---------- */
+let overlayDone=null;
+function closeOverlay(v){const d=overlayDone;overlayDone=null;$('#overlay').replaceChildren();if(d)d(v);}
+function overlay(node,cls){
+  closeOverlay();
+  const veil=h('div',{class:'veil '+(cls||''),onmousedown:e=>{if(e.target===veil)closeOverlay();}},node);
+  $('#overlay').append(veil);
+  return new Promise(res=>{overlayDone=res;});
+}
+function confirmBox(title,body,action,danger){
+  const ok=h('button',{class:'btn '+(danger?'danger':'primary'),onclick:()=>closeOverlay(true)},action);
+  const p=overlay(h('div',{class:'dialog',role:'alertdialog','aria-label':title},
+    h('h2',null,title),h('p',null,body),
+    h('div',{class:'dialog-actions'},h('button',{class:'btn quiet',onclick:()=>closeOverlay()},'Cancel'),ok)));
+  ok.focus();return p.then(v=>v===true);
+}
+function askCode(title,body,action){
+  const inp=h('input',{class:'field code',inputMode:'numeric',maxLength:6,placeholder:'000000',
+    autocomplete:'one-time-code','aria-label':'6-digit code'});
+  const go=()=>{const v=inp.value.trim();if(v)closeOverlay(v);};
+  inp.addEventListener('keydown',e=>{if(e.key==='Enter')go();});
+  const p=overlay(h('div',{class:'dialog',role:'dialog','aria-label':title},
+    h('h2',null,title),h('p',null,body),inp,
+    h('div',{class:'dialog-actions'},h('button',{class:'btn quiet',onclick:()=>closeOverlay()},'Cancel'),
+      h('button',{class:'btn primary',onclick:go},action))));
+  inp.focus();return p.then(v=>v==null?null:v);
+}
+
+/* ---------- routing: the hash is the state worth keeping across a reload ---------- */
+function writeHash(){
+  const p=new URLSearchParams();
+  if(S.view==='secrets'){
+    if(S.project!=null)p.set('p',S.project);
+    if(S.tags.size)p.set('t',[...S.tags].join(','));
+    if(S.sel)p.set('s',S.sel);
+  }
+  const hsh='#'+S.view+(p.toString()?'?'+p:'');
+  if(location.hash!==hsh)history.replaceState(null,'',location.pathname+location.search+hsh);
+}
+function readHash(){
+  const m=location.hash.slice(1).split('?');
+  S.view=['secrets','activity','settings'].includes(m[0])?m[0]:'secrets';
+  const p=new URLSearchParams(m[1]||'');
+  S.project=p.has('p')?p.get('p'):null;
+  S.tags=new Set((p.get('t')||'').split(',').filter(Boolean));
+  S.sel=p.get('s')||null;
+}
+window.addEventListener('hashchange',()=>{readHash();S.mode='view';render();});
+function go(view,patch){S.view=view;S.mode='view';Object.assign(S,patch||{});render();}
+
+/* ---------- sidebar ---------- */
+function navItem(icon,label,count,current,onclick){
+  return h('button',{class:'nav-item','aria-current':current?'true':null,onclick},
+    h('span',{html:icon}),h('span',{class:'nm'},label),count!=null?h('span',{class:'ct'},count):null);
+}
+function renderSidebar(){
+  const inSecrets=S.view==='secrets';
+  const nav=$('#nav');nav.replaceChildren(
+    navItem(I.all,'All secrets',names().length,inSecrets&&S.project==null&&!S.tags.size,
+      ()=>go('secrets',{project:null,tags:new Set(),sel:null})));
+  const pr=projects(),named=Object.keys(pr).filter(Boolean).sort();
+  if(named.length||pr['']!=null){
+    nav.append(h('h2',null,'Projects'));
+    for(const f of named)nav.append(navItem(I.folder,f,pr[f],inSecrets&&S.project===f,
+      ()=>go('secrets',{project:f,sel:null})));
+    if(pr['']!=null&&named.length)nav.append(navItem(I.folder,'No project',pr[''],inSecrets&&S.project==='',
+      ()=>go('secrets',{project:'',sel:null})));
+  }
+  const tg=allTags(),tnames=Object.keys(tg).sort();
+  if(tnames.length){
+    nav.append(h('h2',null,'Tags'));
+    for(const t of tnames)nav.append(navItem(I.tag,t,tg[t],inSecrets&&S.tags.has(t),()=>{
+      const next=new Set(S.tags);next.has(t)?next.delete(t):next.add(t);
+      go('secrets',{tags:next,sel:null});}));
+  }
+  const n=S.data?S.data.members.length:0;
+  $('#sideFoot').replaceChildren(
+    navItem(I.clock,'Activity',null,S.view==='activity',()=>go('activity')),
+    navItem(I.gear,'Settings',null,S.view==='settings',()=>go('settings')),
+    navItem(I.lock,'Lock',null,false,lock),
+    h('div',{class:'who'},n===1?'Only you have access':n+' people have access'));
+}
+
+/* ---------- list pane ---------- */
+function renderList(){
+  const rows=visible().sort((a,b)=>a.localeCompare(b));
+  const search=h('input',{class:'field',id:'search',type:'search',placeholder:'Search names, tags, fields',
+    value:S.q,autocomplete:'off',spellcheck:false,'aria-label':'Search secrets',
+    oninput:e=>{S.q=e.target.value.trim();paintRows();}});
+  const head=h('div',{class:'pane-head'},
+    h('div',{class:'search'},h('span',{html:I.search}),search,S.q?null:h('kbd',null,'/')),
+    h('button',{class:'btn primary',title:'New secret (N)',onclick:()=>startNew()},h('span',{html:I.plus}),'New'));
+  const scope=h('div',{class:'scope',id:'scope'});
+  const body=h('div',{class:'pane-body',id:'rows',role:'listbox','aria-label':'Secrets'});
+  const pane=h('section',{class:'pane list'},head,scope,body);
+  paintRows.rows=rows;
+  return pane;
+}
+function paintRows(){
+  const body=$('#rows'),scope=$('#scope');if(!body)return;
+  const rows=visible().sort((a,b)=>a.localeCompare(b));
+  // scope line: what is being shown, and the one-line way to load it in a shell
+  const bits=[h('b',null,S.project==null?'All secrets':(S.project||'No project')),plural(rows.length,'secret')];
+  scope.replaceChildren(...bits.map((b,i)=>i?h('span',null,b):b));
+  for(const t of S.tags)scope.append(h('button',{class:'chip on',title:'Remove this filter',
+    onclick:()=>{const n=new Set(S.tags);n.delete(t);go('secrets',{tags:n});}},'#'+t,h('span',{html:svg('<path d="M6 6l12 12M18 6 6 18"/>',10)})));
+  if(S.project){
+    const c='envkeep env '+shq(S.project);
+    scope.append(h('span',{class:'grow'}),h('button',{class:'btn sm',title:c,
+      onclick:()=>copy('eval "$('+c+')"','Copied the command that loads '+S.project)},h('span',{html:I.copy}),'Load command'));
+  }
+  body.replaceChildren();
+  if(!rows.length){
+    body.append(names().length
+      ?h('div',{class:'blank'},h('strong',null,'Nothing matches'),'No secret fits this search and filter.',
+          h('div',null,h('button',{class:'btn',onclick:()=>{S.q='';go('secrets',{project:null,tags:new Set()});}},'Show all secrets')))
+      :h('div',{class:'blank'},h('strong',null,'The vault is empty'),
+          'Add a secret here, or pull in the .env files from a project folder with ',
+          h('code',null,'envkeep import ./my-app'),'.',
+          h('div',null,h('button',{class:'btn primary',onclick:()=>startNew()},'Add your first secret'))));
+    return;
+  }
+  let lastGroup=null;
+  for(const n of rows){
+    const f=folderOf(n);
+    if(S.project==null&&f!==lastGroup){lastGroup=f;
+      const count=rows.filter(x=>folderOf(x)===f).length;
+      body.append(h('div',{class:'group'},f||'No project',h('span',{class:'ct'},count)));}
+    const m=metaOf(n),tg=tagsOf(n);
+    const meta=h('div',{class:'meta'});
+    tg.forEach(t=>meta.append(h('span',{class:'chip'+(S.tags.has(t)?' on':'')},'#'+t)));
+    if(m.fields.length)meta.append(h('span',{title:m.fields.join(', '),html:I.rows}),h('span',null,plural(m.fields.length,'field')));
+    if(m.notes)meta.append(h('span',{title:'Has notes',html:I.note}));
+    const row=h('div',{class:'row',role:'option',tabIndex:0,'aria-selected':S.sel===n?'true':'false','data-name':n,
+      onclick:()=>select(n),onkeydown:e=>{if(e.key==='Enter'){e.preventDefault();select(n);}}},
+      h('div',{class:'txt'},h('div',{class:'key'},keyOf(n)),tg.length||m.fields.length||m.notes?meta:null),
+      h('button',{class:'icon quick',title:'Copy value',html:I.copy,
+        onclick:e=>{e.stopPropagation();copyValue(n);}}));
+    body.append(row);
+  }
+}
+function select(n){S.sel=n;S.mode='view';writeHash();
+  document.querySelectorAll('.row').forEach(r=>r.setAttribute('aria-selected',r.dataset.name===n?'true':'false'));
+  $('#main').classList.toggle('has-sel',!!n);renderDetail();}
+async function copyValue(n){
+  try{const o=await opened(n,'copy');copy(o.d.value,'Copied the value of '+keyOf(n),true);
+    if(S.sel===n&&S.mode==='view')renderDetail();}catch(e){fail(e);}
+}
+
+/* ---------- detail pane ---------- */
+function renderDetail(){
+  const pane=$('#detail');if(!pane)return;
+  if(S.mode==='new'||S.mode==='edit'){pane.replaceChildren(...editForm());return;}
+  const n=S.sel;
+  if(!n||!names().includes(n)){
+    pane.replaceChildren(h('div',{class:'pane-head'}),h('div',{class:'pane-body'},
+      h('div',{class:'blank'},h('strong',null,names().length?'Select a secret':'Nothing here yet'),
+        names().length?'Its value stays hidden until you reveal it.':'Secrets you add show up in the list.')));
+    return;
+  }
+  const o=S.open[n],m=metaOf(n),tg=tagsOf(n),f=folderOf(n);
+  const head=h('div',{class:'pane-head'},
+    h('button',{class:'icon back',title:'Back to the list',html:I.back,onclick:()=>select(null)}),
+    h('span',{class:'grow'}),
+    h('button',{class:'btn',title:'Edit (E)',onclick:()=>startEdit(n)},h('span',{html:I.edit}),'Edit'),
+    h('button',{class:'icon danger',title:'Delete',html:I.trash,onclick:()=>removeSecret(n)}));
+
+  // value strip
+  const shown=!!(o&&o.value);
+  const strip=h('div',{class:'strip'+(shown?' open':'')},
+    h('div',{class:'strip-top'},
+      h('div',{class:'strip-val',id:'stripVal'},shown?o.d.value:'•'.repeat(24)),
+      h('button',{class:'icon',title:shown?'Hide (Space)':'Reveal (Space)',html:shown?I.eyeoff:I.eye,onclick:()=>toggleValue(n)}),
+      h('button',{class:'btn primary sm',title:'Copy value (⌘C)',onclick:()=>copyValue(n)},h('span',{html:I.copy}),'Copy')),
+    o?h('div',{class:'strip-foot'},h('span',{class:'shape',title:'Length, character set and a short SHA-256 — compare it with what `envkeep set` printed'},o.d.shape||''),
+        h('span',null,'Hides itself after a minute')):null,
+    o?h('div',{class:'fuse',style:'animation-duration:'+Math.max(0,(o.until-Date.now())/1000)+'s'}):null);
+
+  const kids=[f?h('div',{class:'path'},f+'/'):null,h('h1',{class:'title'},keyOf(n))];
+  if(tg.length)kids.push(h('div',{class:'tags'},tg.map(t=>h('button',{class:'chip',title:'Show everything tagged '+t,
+    onclick:()=>go('secrets',{project:null,tags:new Set([t]),sel:n})},'#'+t))));
+  kids.push(strip);
+
+  if(m.fields.length){
+    kids.push(h('div',{class:'sect'},h('h3',null,'Fields'),h('div',{class:'kv'},m.fields.map(k=>{
+      const open=!!(o&&o.fields[k]);
+      return h('div',{class:'kv-row'},h('span',{class:'k',title:k},k),
+        h('span',{class:'v'+(open?' open':'')},open?o.d.fields[k]:'•'.repeat(12)),
+        h('button',{class:'icon',title:open?'Hide':'Reveal',html:open?I.eyeoff:I.eye,onclick:()=>toggleField(n,k)}),
+        h('button',{class:'icon',title:'Copy '+k,html:I.copy,onclick:async()=>{
+          try{const x=await opened(n,'copy');copy(x.d.fields[k],'Copied '+k,true);renderDetail();}catch(e){fail(e);}}}));
+    }))));
+  }
+  if(m.notes)kids.push(h('div',{class:'sect'},h('h3',null,'Notes'),h('p',{class:'notes'},m.notes)));
+
+  const cmds=[['Read it',getCmd(n)],['Export it',exportCmd(n)]];
+  if(m.fields.length)cmds.push(['Read a field',getCmd(n)+' --field '+shq(m.fields[0])]);
+  kids.push(h('div',{class:'sect'},h('h3',null,'For your coding agent'),
+    h('div',{class:'kv'},cmds.map(([what,c])=>h('div',{class:'cmd'},h('span',{class:'what'},what),
+      h('code',{title:c},c),h('button',{class:'icon',title:'Copy command',html:I.copy,onclick:()=>copy(c,'Copied the command')})))),
+    h('p',{class:'hint'},'These print the value on demand. Nothing is written to disk in plain text.')));
+
+  pane.replaceChildren(head,h('div',{class:'pane-body'},h('div',{class:'wrap'},kids)));
+}
+async function toggleValue(n){
+  try{const o=S.open[n];
+    if(o&&o.value){o.value=false;}else{(await opened(n,'reveal')).value=true;}
+    renderDetail();}catch(e){fail(e);}
+}
+async function toggleField(n,k){
+  try{const o=S.open[n];
+    if(o&&o.fields[k]){o.fields[k]=false;}else{(await opened(n,'reveal')).fields[k]=true;}
+    renderDetail();}catch(e){fail(e);}
+}
+async function removeSecret(n){
+  const more=S.data.members.length>1?' for everyone with access':'';
+  if(!await confirmBox('Delete '+keyOf(n)+'?',
+    'This removes '+n+more+'. If the key was ever shared, revoke it with the provider too.','Delete secret',true))return;
+  try{await api('/api/delete',{name:n});forget(n);S.sel=null;toast('Deleted '+keyOf(n));await load();}catch(e){fail(e);}
+}
+
+/* ---------- new / edit ---------- */
+let form=null;
+function startNew(){form={name:'',folder:S.project||'',value:'',tags:'',notes:'',fields:[]};
+  S.view='secrets';S.mode='new';render();$('#main').classList.add('has-sel');
+  setTimeout(()=>{const e=$(form.folder?'#f_name':'#f_folder');if(e)e.focus();},30);}
+async function startEdit(n){
+  try{const d=await fetchSecret(n,'edit');
+    form={orig:n,name:keyOf(n),folder:folderOf(n),value:d.value,tags:(d.tags||[]).join(' '),
+      notes:d.notes||'',fields:Object.entries(d.fields||{})};
+    S.mode='edit';renderDetail();setTimeout(()=>{const e=$('#f_value');if(e)e.focus();},30);
+  }catch(e){fail(e);}
+}
+function shapeOf(v){
+  if(!v)return {text:'',warn:false};
+  const bits=[plural(v.length,'char')];
+  if(/^[0-9a-f]+$/.test(v))bits.push('lowercase hex');
+  else if(/^[A-Za-z0-9_-]+$/.test(v))bits.push('url-safe base64');
+  else if(v.includes('\n'))bits.push(v.split('\n').length+' lines');
+  const edged=v!==v.trim();
+  if(edged)bits.push('starts or ends with whitespace, which will be stored as typed');
+  return {text:bits.join(', '),warn:edged};
+}
+function editForm(){
+  const isNew=S.mode==='new';
+  const dl=h('datalist',{id:'folders'},Object.keys(projects()).filter(Boolean).sort().map(f=>h('option',{value:f})));
+  const shape=h('p',{class:'hint',id:'f_shape'});
+  const paintShape=()=>{const s=shapeOf(form.value);shape.textContent=s.text;shape.classList.toggle('warn',s.warn);};
+  const fieldRows=h('div',{id:'f_fields'});
+  const paintFields=()=>{fieldRows.replaceChildren(...form.fields.map((kv,i)=>h('div',{class:'frow'},
+    h('input',{class:'field mono',placeholder:'USERNAME',value:kv[0],'aria-label':'Field name',autocomplete:'off',spellcheck:false,oninput:e=>{kv[0]=e.target.value;}}),
+    h('input',{class:'field mono',placeholder:'value',value:kv[1],'aria-label':'Field value',autocomplete:'off',spellcheck:false,oninput:e=>{kv[1]=e.target.value;}}),
+    h('button',{class:'icon danger',type:'button',title:'Remove field',html:I.x,onclick:()=>{form.fields.splice(i,1);paintFields();}}))));};
+  paintFields();paintShape();
+  const cancel=()=>{S.mode='view';form=null;if(!S.sel)$('#main').classList.remove('has-sel');renderDetail();};
+  const body=h('form',{class:'form wrap',autocomplete:'off',onsubmit:e=>{e.preventDefault();saveForm();},
+      onkeydown:e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey)){e.preventDefault();saveForm();}}},
+    dl,
+    h('div',{class:'two'},
+      h('div',null,h('label',{for:'f_folder'},'Project ',h('small',null,'optional')),
+        h('input',{class:'field mono',id:'f_folder',list:'folders',placeholder:'my-app',value:form.folder,autocomplete:'off',spellcheck:false,oninput:e=>{form.folder=e.target.value;}})),
+      h('div',null,h('label',{for:'f_name'},'Name'),
+        h('input',{class:'field mono',id:'f_name',placeholder:'OPENAI_API_KEY',value:form.name,autocomplete:'off',spellcheck:false,oninput:e=>{form.name=e.target.value;}}))),
+    h('label',{for:'f_value'},'Value'),
+    h('textarea',{class:'area mono',id:'f_value',placeholder:'Paste the secret',value:form.value,spellcheck:false,
+      oninput:e=>{form.value=e.target.value;paintShape();}}),
+    shape,
+    h('label',{for:'f_tags'},'Tags ',h('small',null,'separate with spaces')),
+    h('input',{class:'field',id:'f_tags',placeholder:'prod db payments',value:form.tags,autocomplete:'off',spellcheck:false,oninput:e=>{form.tags=e.target.value;}}),
+    h('label',null,'Fields ',h('small',null,'a username, URL or anything else that belongs with this secret')),
+    fieldRows,
+    h('button',{class:'btn sm',type:'button',onclick:()=>{form.fields.push(['','']);paintFields();
+      const r=fieldRows.lastChild;if(r)r.firstChild.focus();}},h('span',{html:I.plus}),'Add a field'),
+    h('label',{for:'f_notes'},'Notes ',h('small',null,'never loaded into your shell')),
+    h('textarea',{class:'area',id:'f_notes',placeholder:'Rotate quarterly. Owned by payments.',value:form.notes,
+      style:'min-height:56px',oninput:e=>{form.notes=e.target.value;}}),
+    h('div',{class:'form-actions'},
+      h('button',{class:'btn primary',id:'f_save'},isNew?'Add secret':'Save changes'),
+      h('button',{class:'btn quiet',type:'button',onclick:cancel},'Cancel'),
+      h('span',{class:'grow'}),h('kbd',null,'⌘↵')),
+    h('p',{class:'hint'},S.data&&S.data.git
+      ?'Saving re-encrypts the vault for everyone with access, then commits and pushes it.'
+      :'Saving re-encrypts the vault for everyone with access.'));
+  return [h('div',{class:'pane-head'},
+      h('button',{class:'icon back',title:'Cancel',html:I.back,onclick:cancel}),
+      h('h1',null,isNew?'New secret':'Edit '+keyOf(form.orig))),
+    h('div',{class:'pane-body'},body)];
+}
+async function saveForm(){
+  const folder=form.folder.trim().replace(/^\/+|\/+$/g,''),name=form.name.trim().replace(/^\/+|\/+$/g,'');
+  if(!name){toast('Give the secret a name','bad');$('#f_name').focus();return;}
+  if(!form.value){toast('Paste a value to store','bad');$('#f_value').focus();return;}
+  let full=folder?folder+'/'+name:name;
+  const fields={};
+  for(const [k,v] of form.fields){const key=k.trim();if(key)fields[key]=v;}
+  const tags=form.tags.split(/[\s,]+/).map(t=>t.replace(/^#/,'')).filter(Boolean);
+  const btn=$('#f_save');btn.disabled=true;
+  try{
+    const isNew=S.mode==='new';
+    if(isNew&&names().includes(full))throw new Error(full+' already exists. Open it to edit it.');
+    if(!isNew&&full!==form.orig){full=(await api('/api/rename',{from:form.orig,to:full})).name;forget(form.orig);}
+    await api('/api/set',{name:full,value:form.value,notes:form.notes,fields,tags});
+    forget(full);S.mode='view';S.sel=full;form=null;
+    if(S.project!=null&&folderOf(full)!==S.project)S.project=folderOf(full);
+    toast(isNew?'Added '+keyOf(full):'Saved '+keyOf(full));
+    await load();
+  }catch(e){btn.disabled=false;fail(e);}
+}
+
+/* ---------- activity ---------- */
+const ACT={get:'Read',reveal:'Revealed',add:'Added',update:'Changed',remove:'Deleted',field:'Field changed',
+  note:'Note changed',tag:'Tags changed',rename:'Renamed',import:'Imported',lock:'Locked',unlock:'Unlocked',
+  autolock:'Auto-locked',sync:'Synced','add-member':'Member added','remove-member':'Member removed',
+  'rotate-identity':'Key rotated','protect-key':'Passphrase set','unprotect-key':'Passphrase removed',
+  '2fa-enable':'2FA turned on','2fa-disable':'2FA turned off',env:'Project loaded',show:'Inspected'};
+const ACT_W=new Set(['add','update','field','note','tag','rename','import','add-member','rotate-identity','protect-key','2fa-enable']);
+const ACT_D=new Set(['remove','remove-member','unprotect-key','2fa-disable']);
+function renderActivity(){
+  const head=h('div',{class:'pane-head'},h('h1',null,'Activity'),
+    h('span',{class:'sub'},'Names and actions only. Values are never written to the log.'),h('span',{class:'grow'}),
+    h('button',{class:'btn sm',onclick:()=>{S.log=null;render();}},'Refresh'));
+  const body=h('div',{class:'pane-body'});
+  const pane=h('section',{class:'pane page'},head,body);
+  if(!S.log){body.append(h('div',{class:'blank'},'Loading…'));
+    api('/api/log?tail=400').then(j=>{S.log=j;if(S.view==='activity')render();}).catch(fail);return pane;}
+  if(!S.log.enabled&&!S.log.entries.length){body.append(h('div',{class:'blank'},h('strong',null,'The access log is off'),
+    'Turn it on to see who read and changed what.',h('div',null,h('button',{class:'btn',onclick:()=>go('settings')},'Open settings'))));return pane;}
+  if(!S.log.entries.length){body.append(h('div',{class:'blank'},h('strong',null,'Nothing logged yet'),
+    'Reads and changes from the app and the CLI appear here.'));return pane;}
+  const tbl=h('table',{class:'log'}),known=new Set(names());let day='';
+  const fmtDay=new Intl.DateTimeFormat(undefined,{weekday:'long',month:'long',day:'numeric',year:'numeric'});
+  const fmtTime=new Intl.DateTimeFormat(undefined,{hour:'2-digit',minute:'2-digit'});
+  for(const e of S.log.entries.slice().reverse()){
+    const d=new Date(e.ts),dk=isNaN(d)?e.ts.slice(0,10):fmtDay.format(d);
+    if(dk!==day){day=dk;tbl.append(h('tr',{class:'day'},h('td',{colSpan:4},dk)));}
+    const cls='act'+(ACT_W.has(e.action)?' w':ACT_D.has(e.action)?' d':'');
+    tbl.append(h('tr',null,h('td',{class:'t'},isNaN(d)?'':fmtTime.format(d)),
+      h('td',{class:'a'},h('span',{class:cls},ACT[e.action]||e.action)),
+      h('td',null,known.has(e.name)
+        ?h('button',{class:'n',onclick:()=>go('secrets',{project:null,tags:new Set(),sel:e.name})},e.name)
+        :h('span',{class:'n'},e.name)),
+      h('td',{class:'src'},e.source==='gui'?'App':e.source==='cli'?'CLI':e.source)));
+  }
+  body.append(tbl);return pane;
+}
+
+/* ---------- settings ---------- */
+function seg(options,current,onpick){
+  return h('div',{class:'seg',role:'group'},options.map(([v,label])=>
+    h('button',{type:'button','aria-pressed':String(v===current),onclick:()=>onpick(v)},label)));
+}
+function toggle(checked,onchange,label){
+  return h('label',{class:'switch'},h('input',{type:'checkbox',checked,'aria-label':label,onchange:e=>onchange(e.target.checked,e.target)}),h('span'));
+}
+function opt(title,help,control){return h('div',{class:'opt'},h('div',null,h('b',null,title),h('span',{class:'help'},help)),control);}
+async function setConfig(key,value,msg){
+  try{await api('/api/config',{key,value});if(msg)toast(msg);await loadSettings();return true;}
+  catch(e){fail(e);return false;}
+}
+function level(j){
+  if(j.cache==='keychain'&&!j.touchid&&!j.totp_enabled)return 'relaxed';
+  if(j.cache==='none'&&j.touchid&&!j.totp_enabled)return 'balanced';
+  if(j.cache==='none'&&j.touchid&&j.totp_enabled)return 'strict';
+  return null;
+}
+async function applyLevel(v){
+  const sets=v==='relaxed'?[['cache','keychain'],['touchid',false],['autolock',60],['unlock_minutes',60]]
+    :v==='balanced'?[['cache','none'],['touchid',true],['unlock_minutes',15]]
+    :[['cache','none'],['touchid',true],['unlock_minutes',5]];
+  try{for(const [key,value] of sets)await api('/api/config',{key,value});
+    toast(v==='strict'&&!S.settings.totp_enabled?'Strict applied. Turn on two-factor below to finish it.':'Protection set to '+v);
+    await loadSettings();}catch(e){fail(e);}
+}
+async function loadSettings(){S.settings=await api('/api/settings');
+  try{S.data=await api('/api/list');}catch(e){}
+  if(S.view==='settings')render();}
+function renderSettings(){
+  const head=h('div',{class:'pane-head'},h('h1',null,'Settings'));
+  const body=h('div',{class:'pane-body'});
+  const pane=h('section',{class:'pane page'},head,body);
+  const j=S.settings;
+  if(!j){body.append(h('div',{class:'blank'},'Loading…'));loadSettings().catch(fail);return pane;}
+  const theme=localStorage.getItem('envkeep-theme')||'auto';
+
+  const protection=h('section',null,h('h2',null,'Protection'),
+    h('p',{class:'lede'},'How much stands between an unlocked Mac and a secret value.'),
+    opt('Preset','Sets the options below in one step.',
+      seg([['relaxed','Relaxed'],['balanced','Balanced'],['strict','Strict']],level(j),applyLevel)),
+    opt('Where decrypted values live','On demand keeps nothing readable between reads. The Keychain cache is faster.',
+      seg([['none','On demand'],['keychain','Keychain cache']],j.cache,v=>setConfig('cache',v,v==='none'?'Values are now decrypted on demand':'Values are now cached in the Keychain'))),
+    j.cache==='keychain'?opt('Empty the cache when idle','Minutes without a read before cached values are removed. 0 keeps them.',
+      h('input',{class:'field num',type:'number',min:0,value:j.autolock,'aria-label':'Idle minutes',
+        onchange:e=>setConfig('autolock',Math.max(0,parseInt(e.target.value||'0',10)),'Idle limit saved')})):null,
+    opt('Touch ID before a value is shown','Asks for Touch ID or your Mac password to reveal or copy. Works in the Envkeep app.',
+      toggle(j.touchid,v=>setConfig('touchid',v,v?'Touch ID is now required':'Touch ID is no longer required'),'Require Touch ID')),
+    opt('Ask again after','Minutes an unlock lasts before Touch ID, the code or the passphrase is needed again.',
+      h('input',{class:'field num',type:'number',min:1,value:j.unlock_minutes,'aria-label':'Minutes unlocked',
+        onchange:e=>setConfig('unlock_minutes',Math.max(1,parseInt(e.target.value||'15',10)),'Unlock window saved')})),
+    opt('Access log','Records which secret was read or changed, and when. Never the value.',
+      toggle(j.log,v=>setConfig('log',v,v?'The access log is on':'The access log is off'),'Access log')));
+
+  // two-factor
+  const tf=h('section',null,h('h2',null,'Two-factor code',h('span',{class:'state'+(j.totp_enabled?' on':'')},j.totp_enabled?'On':'Off')),
+    h('p',{class:'lede'},'Require a 6-digit code from an authenticator app (1Password, Authy, Google Authenticator) before any value is shown.'));
+  if(j.totp_enabled){
+    tf.append(h('button',{class:'btn danger',onclick:async()=>{
+      const code=await askCode('Turn off two-factor','Enter a current code to confirm.','Turn off');if(code==null)return;
+      try{await api('/api/totp/disable',{code});toast('Two-factor is off');await loadSettings();}catch(e){fail(e);}}},'Turn off two-factor'));
+  }else if(S.totpSetup){
+    const t=S.totpSetup,code=h('input',{class:'field mono',inputMode:'numeric',maxLength:6,placeholder:'000000','aria-label':'6-digit code'});
+    const enable=async()=>{try{await api('/api/totp/enable',{code:code.value.trim()});S.totpSetup=null;
+      toast('Two-factor is on');await loadSettings();}catch(e){fail(e);code.select();}};
+    code.addEventListener('keydown',e=>{if(e.key==='Enter')enable();});
+    tf.append(h('p',{class:'hint'},'1. Add this key to your authenticator app.'),
+      h('div',{class:'kv',style:'margin-top:8px'},
+        h('div',{class:'cmd'},h('span',{class:'what'},'Setup key'),h('code',null,t.secret),
+          h('button',{class:'icon',title:'Copy setup key',html:I.copy,onclick:()=>copy(t.secret,'Copied the setup key')})),
+        h('div',{class:'cmd'},h('span',{class:'what'},'Setup link'),h('code',null,t.uri),
+          h('button',{class:'icon',title:'Copy setup link',html:I.copy,onclick:()=>copy(t.uri,'Copied the setup link')}))),
+      h('p',{class:'hint'},'2. Enter the code it shows.'),
+      h('div',{class:'inline'},code,h('button',{class:'btn primary',onclick:enable},'Turn on'),
+        h('button',{class:'btn quiet',onclick:()=>{S.totpSetup=null;render();}},'Cancel')));
+  }else{
+    tf.append(h('button',{class:'btn',onclick:async()=>{
+      try{S.totpSetup=await api('/api/totp/setup',{});render();}catch(e){fail(e);}}},'Set up two-factor'));
+  }
+
+  // passphrase on the key
+  const kp=h('section',null,h('h2',null,'Passphrase on your key',h('span',{class:'state'+(j.key_protected?' on':'')},j.key_protected?'On':'Off')),
+    h('p',{class:'lede'},'Encrypts the key file on this Mac, so a copied file is useless without the passphrase. You unlock once per session, in the app or with envkeep unlock.'));
+  const pw=h('input',{class:'field',type:'password',autocomplete:'new-password',
+    placeholder:j.key_protected?'Current passphrase':'New passphrase, 8 characters or more','aria-label':'Passphrase'});
+  if(j.key_protected){
+    const off=async()=>{if(!pw.value){pw.focus();return;}
+      try{await api('/api/unprotect-key',{passphrase:pw.value});toast('The passphrase is removed');await loadSettings();}
+      catch(e){toast(e.message==='wrong passphrase'?'That passphrase did not open the key':e.message,'bad');pw.select();}};
+    kp.append(h('div',{class:'inline'},pw,h('button',{class:'btn danger',onclick:off},'Remove passphrase')));
+  }else{
+    const pw2=h('input',{class:'field',type:'password',autocomplete:'new-password',placeholder:'Type it again','aria-label':'Confirm passphrase'});
+    const on=async()=>{
+      if(pw.value.length<8){toast('Use 8 characters or more','bad');pw.focus();return;}
+      if(pw.value!==pw2.value){toast('The two passphrases are different','bad');pw2.select();return;}
+      if(!await confirmBox('Set this passphrase?','There is no way to recover the key if the passphrase is forgotten. Teammates keep their own access.','Set passphrase'))return;
+      try{await api('/api/protect-key',{passphrase:pw.value});toast('Your key is now encrypted with the passphrase');await loadSettings();}catch(e){fail(e);}};
+    kp.append(h('div',{class:'inline'},pw,pw2,h('button',{class:'btn',onclick:on},'Set passphrase')));
+  }
+
+  // team
+  const team=h('section',null,h('h2',null,'People with access',h('span',{class:'state'},String(j.members.length))),
+    h('p',{class:'lede'},'Each person is an age public key. Adding or removing one re-encrypts the vault.'),
+    h('div',{class:'kv'},j.members.map(m=>h('div',{class:'kv-row'},
+      h('span',{class:'k',title:m.alias},m.alias||'member'),h('span',{class:'v',title:m.key},m.key),
+      m.key===j.pubkey?h('span',{class:'chip on'},'You')
+        :h('button',{class:'icon danger',title:'Remove '+(m.alias||'member'),html:I.trash,onclick:async()=>{
+          if(!await confirmBox('Remove '+(m.alias||'this person')+'?',
+            'The vault is re-encrypted without their key. They may still hold values they already read, so rotate anything sensitive.','Remove access',true))return;
+          try{await api('/api/remove-member',{who:m.key});toast('Removed '+(m.alias||'member'));await loadSettings();}catch(e){fail(e);}}})))));
+  const alias=h('input',{class:'field',placeholder:'Name',style:'flex:0 0 120px','aria-label':'Name',autocomplete:'off'});
+  const key=h('input',{class:'field mono',placeholder:'age1… public key','aria-label':'Public key',autocomplete:'off',spellcheck:false});
+  team.append(h('div',{class:'inline'},alias,key,h('button',{class:'btn',onclick:async()=>{
+    if(!key.value.trim()){key.focus();return;}
+    try{await api('/api/add-member',{alias:alias.value.trim(),pubkey:key.value.trim()});
+      toast('Added '+(alias.value.trim()||'member'));await loadSettings();}catch(e){fail(e);}}},'Add person')),
+    h('p',{class:'hint'},'A teammate gets their key with envkeep pubkey.'));
+
+  const here=h('section',null,h('h2',null,'This Mac'),
+    h('div',{class:'kv',style:'margin-top:10px'},
+      [['Your public key',j.pubkey||'Locked',true],['Key file',j.identity],['Vault folder',j.vault_dir],['Access log',j.access_log],['Version',j.version]]
+        .map(([k,v,cp])=>h('div',{class:'cmd'},h('span',{class:'what'},k),h('code',{title:v},v),
+          cp&&j.pubkey?h('button',{class:'icon',title:'Copy public key',html:I.copy,onclick:()=>copy(j.pubkey,'Copied your public key')}):null))),
+    opt('Appearance','Follow macOS, or pick one.',
+      seg([['auto','Auto'],['light','Light'],['dark','Dark']],theme,v=>{localStorage.setItem('envkeep-theme',v);applyTheme();render();})));
+
+  body.append(h('div',{class:'settings'},protection,tf,kp,team,here));
+  return pane;
+}
+
+/* ---------- lock ---------- */
+async function lock(){
+  try{const j=await api('/api/lock',{});forgetAll();bioUntil=0;
+    if(!j.gated)toast('Nothing is set to ask before a value is shown, so Lock only cleared the cache. Add a gate in Settings.','warn');
+    else toast(j.count?'Locked. Removed '+plural(j.count,'cached value')+'.':'Locked');
+    await boot();
+  }catch(e){fail(e);}
+}
+
+/* ---------- command palette ---------- */
+function palette(){
+  const cmds=[
+    {kind:'Action',label:'New secret',run:()=>startNew()},
+    {kind:'Action',label:'Lock the vault',run:lock},
+    {kind:'Go to',label:'All secrets',run:()=>go('secrets',{project:null,tags:new Set(),sel:null})},
+    {kind:'Go to',label:'Activity',run:()=>go('activity')},
+    {kind:'Go to',label:'Settings',run:()=>go('settings')},
+  ];
+  if(S.data&&S.data.cache==='keychain')cmds.push({kind:'Action',label:'Refresh the Keychain cache',run:async()=>{
+    try{const j=await api('/api/sync',{});toast('Cached '+plural(j.count,'value')+' in the Keychain');}catch(e){fail(e);}}});
+  Object.keys(projects()).filter(Boolean).sort().forEach(f=>cmds.push({kind:'Project',mono:f,run:()=>go('secrets',{project:f,sel:null})}));
+  Object.keys(allTags()).sort().forEach(t=>cmds.push({kind:'Tag',mono:'#'+t,run:()=>go('secrets',{project:null,tags:new Set([t]),sel:null})}));
+  names().forEach(n=>{
+    cmds.push({kind:'Open',mono:n,run:()=>go('secrets',{project:null,tags:new Set(),sel:n})});
+    cmds.push({kind:'Copy value',mono:n,run:()=>copyValue(n)});
+    cmds.push({kind:'Copy command',mono:n,run:()=>copy(exportCmd(n),'Copied the command')});
+  });
+  let hits=cmds,idx=0;
+  const input=h('input',{placeholder:'Find a secret, project or action',autocomplete:'off',spellcheck:false,'aria-label':'Command palette'});
+  const box=h('div',{class:'results',role:'listbox'});
+  const paint=()=>{box.replaceChildren();
+    if(!hits.length){box.append(h('div',{class:'none'},'Nothing matches'));return;}
+    hits.slice(0,60).forEach((c,i)=>box.append(h('div',{class:'o',role:'option','aria-selected':String(i===idx),
+      onmousemove:()=>{if(idx!==i){idx=i;paint();}},onclick:()=>{closeOverlay();c.run();}},
+      h('span',{class:'l'},c.mono?h('b',null,c.mono):c.label),h('span',{class:'kind'},c.kind))));
+    const a=box.children[idx];if(a)a.scrollIntoView({block:'nearest'});};
+  input.addEventListener('input',()=>{const q=input.value.toLowerCase().trim();idx=0;
+    hits=q?cmds.filter(c=>((c.mono||c.label)+' '+c.kind).toLowerCase().includes(q)):cmds;paint();});
+  input.addEventListener('keydown',e=>{
+    if(e.key==='ArrowDown'){e.preventDefault();idx=Math.min(Math.min(hits.length,60)-1,idx+1);paint();}
+    else if(e.key==='ArrowUp'){e.preventDefault();idx=Math.max(0,idx-1);paint();}
+    else if(e.key==='Enter'){e.preventDefault();const c=hits[idx];if(c){closeOverlay();c.run();}}});
+  paint();overlay(h('div',{class:'panel'},input,box),'palette');input.focus();
+}
+
+/* ---------- render ---------- */
+function render(){
+  writeHash();renderSidebar();
+  const main=$('#main');
+  if(S.view==='activity'){main.className='main';main.replaceChildren(renderActivity());return;}
+  if(S.view==='settings'){main.className='main';main.replaceChildren(renderSettings());return;}
+  if(S.sel&&!names().includes(S.sel))S.sel=null;
+  main.className='main'+((S.sel||S.mode!=='view')?' has-sel':'');
+  main.replaceChildren(renderList(),h('section',{class:'pane detail',id:'detail'}));
+  paintRows();renderDetail();
+  const cur=document.querySelector('.row[aria-selected="true"]');if(cur)cur.scrollIntoView({block:'nearest'});
+}
+async function load(keepMode){
+  S.data=await api('/api/list');
+  for(const n of Object.keys(S.open))if(!S.data.secrets.includes(n))forget(n);
+  if(S.project&&!(S.project in projects()))S.project=null;
+  const live=allTags();S.tags=new Set([...S.tags].filter(t=>t in live));
+  if(!keepMode)render();
+}
+async function boot(){
+  let st;
+  try{st=await api('/api/status');}catch(e){fail(e);return;}
+  if(st.key_locked){showGate();return;}
+  $('#gate').hidden=true;$('#app').hidden=false;
+  try{await load();}catch(e){fail(e);}
+}
+
+/* ---------- keyboard ---------- */
+const typing=()=>/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
+document.addEventListener('keydown',e=>{
+  const mod=e.metaKey||e.ctrlKey;
+  if(!$('#gate').hidden)return;
+  if(mod&&e.key.toLowerCase()==='k'){e.preventDefault();overlayDone?closeOverlay():palette();return;}
+  if(e.key==='Escape'){
+    if(overlayDone){closeOverlay();return;}
+    if(typing()&&document.activeElement.id==='search'){S.q='';document.activeElement.value='';document.activeElement.blur();paintRows();return;}
+    return;
+  }
+  if(overlayDone||typing()||S.view!=='secrets'||S.mode!=='view')return;
+  if(mod&&e.key.toLowerCase()==='c'&&S.sel&&!String(getSelection())){e.preventDefault();copyValue(S.sel);return;}
+  if(mod||e.altKey)return;
+  if(e.key==='n'){e.preventDefault();startNew();}
+  else if(e.key==='/'){e.preventDefault();$('#search').focus();}
+  else if(e.key==='e'&&S.sel){e.preventDefault();startEdit(S.sel);}
+  else if(e.key===' '&&S.sel&&document.activeElement.tagName!=='BUTTON'){e.preventDefault();toggleValue(S.sel);}
+  else if(e.key==='ArrowDown'||e.key==='ArrowUp'||e.key==='j'||e.key==='k'){
+    const rows=[...document.querySelectorAll('.row')];if(!rows.length)return;e.preventDefault();
+    const i=rows.findIndex(r=>r.dataset.name===S.sel),down=e.key==='ArrowDown'||e.key==='j';
+    const next=rows[Math.max(0,Math.min(rows.length-1,i<0?0:i+(down?1:-1)))];
+    select(next.dataset.name);next.scrollIntoView({block:'nearest'});
+  }
+});
+
+readHash();boot();
+</script>
+</body></html>

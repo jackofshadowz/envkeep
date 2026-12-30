@@ -59,14 +59,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMenu()
 
-        let rect = NSRect(x: 0, y: 0, width: 920, height: 740)
+        let rect = NSRect(x: 0, y: 0, width: 1180, height: 760)
+        // The page draws right up under a transparent title bar, so the window
+        // reads as one surface. The page leaves the top 28pt clear for it.
         window = NSWindow(
             contentRect: rect,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
         window.title = "Envkeep"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
         window.center()
-        window.setFrameAutosaveName("SecretsMainWindow")
+        window.setFrameAutosaveName("EnvkeepMainWindow")
         window.minSize = NSSize(width: 560, height: 480)
 
         let config = WKWebViewConfiguration()
@@ -91,6 +95,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     // Find the `envkeep` CLI. A launched .app has a minimal PATH, so probe the
     // usual install locations explicitly (with the legacy `secrets` name as fallback).
     func locateSecrets() -> String? {
+        // Development override: run the app against a working copy of the CLI.
+        if let dev = ProcessInfo.processInfo.environment["ENVKEEP_BIN"],
+           FileManager.default.isExecutableFile(atPath: dev) { return dev }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let dirs = ["\(home)/.local/bin", "/usr/local/bin", "/opt/homebrew/bin"]
         for d in dirs {
@@ -177,9 +184,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate,
     func showSplash(_ html: String, color: String) {
         webView.loadHTMLString(
             """
-            <body style='background:#0f1115;color:\(color);margin:0;height:100vh;
+            <meta name='color-scheme' content='light dark'>
+            <style>body{background:#f3f4f1}@media (prefers-color-scheme:dark){body{background:#191b1d}}</style>
+            <body style='color:\(color);margin:0;height:100vh;
             display:flex;align-items:center;justify-content:center;text-align:center;
-            padding:40px;font:15px/1.6 -apple-system,BlinkMacSystemFont,sans-serif'>
+            padding:40px;font:14px/1.6 -apple-system,BlinkMacSystemFont,sans-serif'>
             <div>\(html)</div></body>
             """, baseURL: nil)
     }
