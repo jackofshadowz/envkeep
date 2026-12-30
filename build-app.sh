@@ -28,7 +28,7 @@ cat > "$contents/Info.plist" <<'PLIST'
   <key>CFBundleIdentifier</key>      <string>com.envkeep.app</string>
   <key>CFBundleExecutable</key>      <string>Envkeep</string>
   <key>CFBundlePackageType</key>     <string>APPL</string>
-  <key>CFBundleShortVersionString</key> <string>1.1</string>
+  <key>CFBundleShortVersionString</key> <string>1.2</string>
   <key>CFBundleVersion</key>         <string>1</string>
   <key>LSMinimumSystemVersion</key>  <string>12.0</string>
   <key>NSHighResolutionCapable</key> <true/>

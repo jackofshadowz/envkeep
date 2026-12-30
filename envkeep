@@ -22,7 +22,7 @@ macOS `security` tool.
 
 from __future__ import annotations
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 import argparse
 import base64
@@ -69,6 +69,41 @@ SESSION_ID = CONFIG_DIR / ".session-identity" # decrypted identity for the unloc
 SESSION_EXP = CONFIG_DIR / ".session-exp"     # epoch when the unlock window ends
 CACHE_STAMP = CONFIG_DIR / ".cache-stamp"     # vault digest the Keychain cache reflects
 CACHE_INDEX = CONFIG_DIR / ".cache-index"     # names currently cached (names only)
+MANUAL_LOCK = CONFIG_DIR / ".manual-lock"     # you pressed Lock: no automatic unlock
+SYNC_STATE = CONFIG_DIR / ".sync-state"       # outcome of the last git commit/push
+BACKUP_STATE = CONFIG_DIR / ".backup-state"   # outcome of the last offsite backup
+BACKUP_LOCK = CONFIG_DIR / ".backup.lock"     # one background backup at a time
+UNLOCK_KC_SERVICE = KEYCHAIN_SERVICE + "-unlock"
+# The Keychain is a macOS thing. Elsewhere (Linux CI, a sandbox) the cache and
+# the remembered passphrase simply are not available; everything else works.
+HAVE_KEYCHAIN = shutil.which("security") is not None
+
+HISTORY_KEEP = 5            # previous values kept per secret
+TRASH_DAYS = 30             # how long a deleted secret can be brought back
+LOG_MAX_BYTES = 5_000_000   # access.log is rolled over past this size
+
+
+def now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def read_state(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(path: Path, state: dict):
+    """Small status files, written whole and atomically. Never fatal."""
+    try:
+        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}")
+        tmp.write_text(json.dumps(state))
+        tmp.chmod(0o600)
+        tmp.replace(path)
+    except OSError:
+        pass
 
 
 class Busy(Exception):
@@ -126,6 +161,9 @@ def log_access(cfg: dict, action: str, name: str = "", source: str = "cli"):
     try:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         ts = datetime.now().astimezone().isoformat(timespec="seconds")
+        # keep one previous file rather than growing without limit
+        if ACCESS_LOG.exists() and ACCESS_LOG.stat().st_size > LOG_MAX_BYTES:
+            ACCESS_LOG.replace(ACCESS_LOG.with_name(ACCESS_LOG.name + ".1"))
         with ACCESS_LOG.open("a") as f:
             f.write(f"{ts}\t{source}\t{action}\t{name}\n")
         ACCESS_LOG.chmod(0o600)
@@ -474,7 +512,8 @@ def decrypt_identity(passphrase: str, dest: Path) -> bool:
     The plaintext lands under a temporary name first, so a failed attempt can
     never leave a half-written or empty key where a good one is expected.
     """
-    tmp = dest.with_name(dest.name + ".new")
+    # per-process name: two agents unlocking at once must not share a temp file
+    tmp = dest.with_name(f"{dest.name}.{os.getpid()}.new")
     tmp.unlink(missing_ok=True)
     legacy = _is_legacy_enc(ENC_IDENTITY)
     if legacy:
@@ -529,8 +568,67 @@ def unprotect_key(cfg: dict, passphrase: str):
         raise ValueError("wrong passphrase")
     ENC_IDENTITY.unlink(missing_ok=True)
     cfg["key_protected"] = False
+    cfg.pop("auto_unlock", None)
     save_config(cfg)
     clear_session()
+    kc_delete("passphrase", UNLOCK_KC_SERVICE)
+    MANUAL_LOCK.unlink(missing_ok=True)
+
+
+# Unlocking without a person
+# --------------------------
+# A passphrase protects the key file wherever a copy of it ends up — a stolen
+# disk image, the offsite backup. It should not also mean an agent stalls every
+# few minutes waiting for someone to type. With auto-unlock on, the passphrase
+# is kept in the login Keychain and envkeep opens the key by itself. The
+# Keychain is locked when the Mac is locked or logged out, so what this trades
+# away is only protection against software already running as you — which can
+# call `envkeep get` anyway.
+#
+# Pressing Lock is still a person saying "stop": it leaves a marker that turns
+# automatic unlocking off until someone unlocks with the passphrase again.
+
+def auto_unlock_on(cfg: dict) -> bool:
+    return bool(cfg.get("auto_unlock")) and key_protected(cfg)
+
+
+def set_auto_unlock(cfg: dict, on: bool, passphrase: str = ""):
+    """Turn automatic unlocking on (the passphrase is checked first) or off."""
+    if not on:
+        cfg.pop("auto_unlock", None)
+        save_config(cfg)
+        kc_delete("passphrase", UNLOCK_KC_SERVICE)
+        return
+    if not key_protected(cfg):
+        raise ValueError("the key has no passphrase, so there is nothing to unlock")
+    if not start_session(cfg, passphrase):
+        raise ValueError("wrong passphrase")
+    kc_set("passphrase", passphrase, UNLOCK_KC_SERVICE)
+    if kc_get("passphrase", UNLOCK_KC_SERVICE) != passphrase:
+        raise ValueError("could not store the passphrase in the Keychain")
+    cfg["auto_unlock"] = True
+    save_config(cfg)
+    MANUAL_LOCK.unlink(missing_ok=True)
+
+
+def try_auto_unlock(cfg: dict) -> bool:
+    if not auto_unlock_on(cfg) or MANUAL_LOCK.exists():
+        return False
+    passphrase = kc_get("passphrase", UNLOCK_KC_SERVICE)
+    if not passphrase or not start_session(cfg, passphrase):
+        return False
+    log_access(cfg, "unlock", "automatic")
+    return True
+
+
+def manual_lock(cfg: dict):
+    """Lock on purpose: close the session and hold automatic unlocking off."""
+    clear_session()
+    if key_protected(cfg):
+        try:
+            MANUAL_LOCK.write_text(now_iso())
+        except OSError:
+            pass
 
 
 def session_valid() -> bool:
@@ -565,7 +663,7 @@ def active_identity(cfg: dict) -> Path:
     """Path to a usable plaintext identity, or raise Locked if protected & locked."""
     if not key_protected(cfg):
         return IDENTITY_FILE
-    if session_valid():
+    if session_valid() or try_auto_unlock(cfg):
         return SESSION_ID
     raise Locked()
 
@@ -788,6 +886,8 @@ def kc_set(name: str, value: str, service: str | None = None):
     what keeps multi-line secrets (PEM keys, service-account JSON) and values
     with edge whitespace byte-identical through the round trip.
     """
+    if not HAVE_KEYCHAIN:
+        return
     blob = KC_B64 + base64.b64encode(value.encode()).decode()
     subprocess.run(
         ["security", "add-generic-password", "-U",
@@ -798,6 +898,8 @@ def kc_set(name: str, value: str, service: str | None = None):
 
 
 def kc_get(name: str, service: str | None = None) -> str | None:
+    if not HAVE_KEYCHAIN:
+        return None
     out = subprocess.run(
         ["security", "find-generic-password",
          "-s", service or KEYCHAIN_SERVICE, "-a", name, "-w"],
@@ -814,10 +916,12 @@ def kc_get(name: str, service: str | None = None) -> str | None:
     return raw                         # entry cached by an older envkeep
 
 
-def kc_delete(name: str) -> bool:
+def kc_delete(name: str, service: str | None = None) -> bool:
+    if not HAVE_KEYCHAIN:
+        return False
     out = subprocess.run(
         ["security", "delete-generic-password",
-         "-s", KEYCHAIN_SERVICE, "-a", name],
+         "-s", service or KEYCHAIN_SERVICE, "-a", name],
         capture_output=True,
     )
     return out.returncode == 0
@@ -872,19 +976,57 @@ def git_sync_pull(cfg: dict, require: bool = True):
 
 
 def git_commit_push(cfg: dict, message: str):
+    """Commit and push the vault, then start a background offsite backup.
+
+    This runs after every change to the vault, from the CLI and the app. A
+    failure here never fails the write that already happened, so it is also
+    recorded where the app can show it — a warning on stderr is invisible to
+    someone clicking Save.
+    """
+    try:
+        _git_commit_push(cfg, message)
+    finally:
+        start_auto_backup(cfg)
+
+
+def _git_commit_push(cfg: dict, message: str):
     if not (cfg.get("auto_git") and is_git_repo(cfg)):
         return
     git(cfg, "add", "vault.age", "recipients.txt")
     r = git(cfg, "commit", "-m", message)
     if r.returncode != 0 and "nothing to commit" not in (r.stdout + r.stderr):
-        info(f"warning: git commit failed: {r.stderr.strip()}")
+        why = r.stderr.strip() or r.stdout.strip()
+        info(f"warning: git commit failed: {why}")
+        write_state(SYNC_STATE, {"ok": False, "when": now_iso(),
+                                 "error": f"git commit failed: {why[:300]}"})
         return
     if git_upstream(cfg) is None:
+        write_state(SYNC_STATE, {"ok": True, "when": now_iso(), "remote": False})
         return              # local-only vault history: committed, nothing to push
     push = git(cfg, "push")
     if push.returncode != 0:
-        info(f"warning: git push failed (changes committed locally): "
-             f"{push.stderr.strip()}")
+        why = push.stderr.strip()
+        info(f"warning: git push failed (changes committed locally): {why}")
+        write_state(SYNC_STATE, {"ok": False, "when": now_iso(), "remote": True,
+                                 "error": f"git push failed: {why[:300]}"})
+        return
+    write_state(SYNC_STATE, {"ok": True, "when": now_iso(), "remote": True})
+
+
+def start_auto_backup(cfg: dict):
+    """Kick off an offsite backup without making the caller wait for it."""
+    b = cfg.get("backup") or {}
+    if os.environ.get("ENVKEEP_NO_AUTO_BACKUP") or not b.get("auto", True):
+        return
+    if not _backup_ready(b):
+        return
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "backup", "--auto"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
 
 
 # --------------------------------------------------------------------------- #
@@ -1180,10 +1322,10 @@ def backup_run(cfg: dict, with_key: bool | None = None, source: str = "cli") -> 
         index = _backup_index(b)
         _put(b, None, b.get("prefix", "") + "index.json",
              json.dumps(sorted(set(index + [snap])), indent=2).encode())
-    b["last"], b["last_id"] = manifest["created"], snap
-    cfg["backup"] = b
-    save_config(cfg)
-    log_access(cfg, "backup", snap, source)
+    pruned = backup_prune(b, secret, snap)
+    write_state(BACKUP_STATE, {"ok": True, "last": manifest["created"], "last_id": snap,
+                               "key": manifest["includes_key"]})
+    log_access(cfg, "backup", snap + (f" (removed {pruned} old)" if pruned else ""), source)
     return {"id": snap, "files": sorted(files), "key": manifest["includes_key"], "note": note}
 
 
@@ -1197,11 +1339,43 @@ def _backup_index(b: dict) -> list:
         raise ValueError("the snapshot index in the bucket is damaged")
 
 
+SNAPSHOT_FILES = ("vault.age", "recipients.txt", "identity.enc", "manifest.json")
+
+
+def backup_prune(b: dict, secret, newest: str) -> int:
+    """Delete the oldest snapshots beyond `keep`. Best effort: a failure to
+    tidy up never fails the backup that just succeeded."""
+    keep = max(1, int(b.get("keep", 30)))
+    try:
+        snaps = sorted(set(_backup_snapshots(b, secret) + [newest]))
+        gone = snaps[:-keep]
+        for snap in gone:
+            base = f"{b.get('prefix', '')}{snap}/"
+            for name in SNAPSHOT_FILES:
+                try:                      # a file that is not there is fine
+                    if b.get("transport") == "wrangler":
+                        _wrangler(b, "r2", "object", "delete",
+                                  f"{b['bucket']}/{base}{name}", "--remote")
+                    else:
+                        _s3(b, secret, "DELETE", base + name)
+                except ValueError:
+                    pass
+        if gone and b.get("transport") == "wrangler":
+            _put(b, None, b.get("prefix", "") + "index.json",
+                 json.dumps(snaps[-keep:], indent=2).encode())
+        return len(gone)
+    except ValueError:
+        return 0
+
+
 def backup_list(cfg: dict) -> list:
     """Snapshot ids in the bucket, oldest first."""
-    import xml.etree.ElementTree as ET
     b = backup_settings(cfg)
-    secret = backup_secret(b)
+    return _backup_snapshots(b, backup_secret(b))
+
+
+def _backup_snapshots(b: dict, secret) -> list:
+    import xml.etree.ElementTree as ET
     if b.get("transport") == "wrangler":
         return sorted(_backup_index(b))
     prefix, out, token = b.get("prefix", ""), [], None
@@ -1259,11 +1433,45 @@ def backup_restore(cfg: dict, dest: Path, snapshot: str | None = None) -> dict:
 
 def backup_status(cfg: dict) -> dict:
     b = cfg.get("backup") or {}
-    ready = _backup_ready(b)
-    return {"configured": ready, "transport": b.get("transport", "s3"), "endpoint": b.get("endpoint", ""), "bucket": b.get("bucket", ""),
+    st = read_state(BACKUP_STATE)
+    return {"configured": _backup_ready(b), "transport": b.get("transport", "s3"),
+            "endpoint": b.get("endpoint", ""), "bucket": b.get("bucket", ""),
             "key_id": b.get("key_id", ""), "prefix": b.get("prefix", ""),
-            "with_key": bool(b.get("with_key")), "last": b.get("last", ""),
-            "last_id": b.get("last_id", ""), "key_protected": key_protected(cfg)}
+            "with_key": bool(b.get("with_key")), "auto": bool(b.get("auto", True)),
+            "keep": int(b.get("keep", 30)),
+            "last": st.get("last") or b.get("last", ""),
+            "last_id": st.get("last_id") or b.get("last_id", ""),
+            "error": "" if st.get("ok", True) else st.get("error", ""),
+            "error_at": "" if st.get("ok", True) else st.get("when", ""),
+            "key_protected": key_protected(cfg)}
+
+
+def backup_auto(cfg: dict):
+    """The background run started after a change. Only one runs at a time; if
+    the vault changed again while it was uploading, it goes round once more so
+    the newest state is what ends up in the bucket."""
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    fh = open(BACKUP_LOCK, "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return                            # another run is on it
+    try:
+        for _ in range(3):
+            before = vault_digest(cfg)
+            try:
+                backup_run(cfg, source="auto")
+            except (ValueError, Die) as e:
+                prev = read_state(BACKUP_STATE)
+                write_state(BACKUP_STATE, {
+                    "ok": False, "when": now_iso(), "last": prev.get("last", ""),
+                    "last_id": prev.get("last_id", ""),
+                    "error": str(getattr(e, "msg", e))[:400]})
+                return
+            if vault_digest(cfg) == before:
+                return
+    finally:
+        fh.close()
 
 
 def _backup_cli(fn, *a, **kw):
@@ -1276,14 +1484,38 @@ def _backup_cli(fn, *a, **kw):
 def cmd_backup(args):
     """Upload an encrypted snapshot of the vault to the configured bucket."""
     cfg = require_config()
+    if args.auto:
+        backup_auto(cfg)
+        return
     with_key = True if args.with_key else (False if args.no_key else None)
-    r = _backup_cli(backup_run, cfg, with_key)
+    try:
+        r = backup_run(cfg, with_key)
+    except ValueError as e:
+        prev = read_state(BACKUP_STATE)
+        write_state(BACKUP_STATE, {"ok": False, "when": now_iso(), "error": str(e)[:400],
+                                   "last": prev.get("last", ""),
+                                   "last_id": prev.get("last_id", "")})
+        die(str(e))
     print(f"✓ Backed up snapshot {r['id']}  ({', '.join(r['files'])})")
     if r["note"]:
         info("  " + r["note"])
     if not r["key"]:
         info("  The key is not in this snapshot. Without your key (or a teammate's), "
              "a restored vault cannot be opened — keep a copy of the key somewhere safe.")
+
+
+def cmd_backup_config(args):
+    """envkeep backup auto on|off · envkeep backup keep N"""
+    cfg = require_config()
+    b = _backup_cli(backup_settings, cfg)
+    if args.backup_cmd == "auto":
+        b["auto"] = args.value == "on"
+        print(f"✓ Backing up after every change is {'on' if b['auto'] else 'off'}.")
+    else:
+        b["keep"] = max(1, args.count)
+        print(f"✓ Keeping the newest {b['keep']} snapshots.")
+    cfg["backup"] = b
+    save_config(cfg)
 
 
 def cmd_backup_setup(args):
@@ -1344,7 +1576,11 @@ def cmd_backup_status(args):
     print(f"through   {'wrangler' if s['transport'] == 'wrangler' else s['endpoint']}")
     print(f"prefix    {s['prefix'] or '(none)'}")
     print(f"key       {'included, passphrase-encrypted' if s['with_key'] and s['key_protected'] else 'not included'}")
+    print(f"auto      {'after every change' if s['auto'] else 'off — run `envkeep backup` yourself'}")
+    print(f"keeps     the newest {s['keep']} snapshots")
     print(f"last      {s['last'] or 'never'}")
+    if s["error"]:
+        print(f"problem   {s['error']}  ({s['error_at']})")
 
 
 # --------------------------------------------------------------------------- #
@@ -1555,35 +1791,124 @@ def require_content(name: str, entry):
 
 
 def set_primary_value(entry, value: str):
-    """Return `entry` with its primary value replaced, preserving notes/fields.
-    Stays a bare string when there was no metadata."""
-    if isinstance(entry, dict):
-        out = dict(entry)
-        out["value"] = value
-        return out
-    return value
+    """Return `entry` with its primary value replaced, everything else kept.
+
+    A value that actually changes is dated, and the one it replaces is kept in
+    a short history, so "what was this before I pasted over it" has an answer.
+    """
+    out = dict(entry) if isinstance(entry, dict) else {"value": entry or ""}
+    old = out.get("value", "")
+    if old != value:
+        if old:
+            past = [{"value": old, "until": now_iso()}] + list(out.get("history", []))
+            out["history"] = past[:HISTORY_KEEP]
+        out["changed"] = now_iso()
+    out["value"] = value
+    return out
 
 
 def with_meta(entry, notes=None, fields=None, tags=None):
     """Attach/replace notes, fields and/or tags. Pass None to leave that part
-    as-is. Collapses back to a plain string when no metadata remains."""
-    value = secret_value(entry)
-    n = (secret_notes(entry) if notes is None else notes) or ""
-    n = n.strip()
+    as-is. Anything else the entry carries (history, dates) is kept. Collapses
+    back to a plain string when nothing but the value remains."""
+    out = dict(entry) if isinstance(entry, dict) else {"value": entry or ""}
+    out.setdefault("value", "")
+    n = ((secret_notes(entry) if notes is None else notes) or "").strip()
     f = secret_fields(entry) if fields is None else dict(fields)
     f = {k: v for k, v in f.items() if k}          # drop blank keys
     t = secret_tags(entry) if tags is None else tags
     t = sorted({norm_tag(x) for x in t if norm_tag(x)})   # normalise + de-dupe
-    if not n and not f and not t:
-        return value                               # collapse to plain string
-    out = {"value": value}
-    if n:
-        out["notes"] = n
-    if f:
-        out["fields"] = f
-    if t:
-        out["tags"] = t
-    return out
+    for key, val in (("notes", n), ("fields", f), ("tags", t)):
+        if val:
+            out[key] = val
+        else:
+            out.pop(key, None)
+    return out["value"] if set(out) == {"value"} else out
+
+
+def secret_history(entry) -> list:
+    """Previous values, newest first: [{value, until}]."""
+    if not isinstance(entry, dict):
+        return []
+    return [h for h in entry.get("history", []) if isinstance(h, dict) and h.get("value")]
+
+
+def secret_changed(entry) -> str:
+    return entry.get("changed", "") if isinstance(entry, dict) else ""
+
+
+def secret_rotate_days(entry) -> int:
+    try:
+        return max(0, int(entry.get("rotate_days", 0))) if isinstance(entry, dict) else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def with_rotation(entry, days: int):
+    """Ask to be reminded `days` after the value last changed (0 = no reminder).
+    A secret with no recorded change starts counting from now."""
+    out = dict(entry) if isinstance(entry, dict) else {"value": entry or ""}
+    if days > 0:
+        out["rotate_days"] = int(days)
+        out.setdefault("changed", now_iso())
+    else:
+        out.pop("rotate_days", None)
+    return out["value"] if set(out) == {"value"} else out
+
+
+def rotation_due(entry) -> str:
+    """The date (YYYY-MM-DD) this secret is due to be rotated, or ''."""
+    days = secret_rotate_days(entry)
+    if not days:
+        return ""
+    try:
+        start = datetime.fromisoformat(secret_changed(entry))
+    except ValueError:
+        return ""
+    from datetime import timedelta
+    return (start + timedelta(days=days)).date().isoformat()
+
+
+def days_until(date_iso: str) -> int:
+    return (datetime.fromisoformat(date_iso).date() - datetime.now().date()).days
+
+
+def trash_purge(data: dict):
+    """Forget deleted secrets once they are older than TRASH_DAYS."""
+    trash = data.get("trash") or {}
+    keep = {}
+    for name, item in trash.items():
+        try:
+            age = datetime.now().astimezone() - datetime.fromisoformat(item["deleted"])
+            if age.days < TRASH_DAYS:
+                keep[name] = item
+        except (KeyError, TypeError, ValueError):
+            pass
+    if keep:
+        data["trash"] = keep
+    else:
+        data.pop("trash", None)
+
+
+def trash_put(data: dict, name: str):
+    """Take a secret out of the vault's live set but keep it recoverable.
+    It stays inside the encrypted vault, and is gone for good after TRASH_DAYS."""
+    entry = data["secrets"].pop(name)
+    data.setdefault("trash", {})[name] = {"entry": entry, "deleted": now_iso()}
+    trash_purge(data)
+
+
+def trash_restore(data: dict, name: str) -> str:
+    trash = data.get("trash") or {}
+    hit = match_name(trash, name)
+    if hit is None:
+        raise ValueError(f'nothing named "{name}" is waiting to be restored')
+    clash = match_name(data["secrets"], hit)
+    if clash:
+        raise ValueError(f'"{clash}" exists again — rename or remove it first')
+    data["secrets"][hit] = trash.pop(hit)["entry"]
+    trash_purge(data)
+    return hit
 
 
 def cmd_sync(args):
@@ -1621,7 +1946,8 @@ def cmd_get(args):
     # a pull, the app or a teammate can change the file underneath it, and a
     # cached read would otherwise keep serving the old value forever. Fields
     # are not cached, so --field always goes to the vault.
-    usable_cache = cache_enabled(cfg) and cache_fresh(cfg) and not field
+    usable_cache = (cache_enabled(cfg) and cache_fresh(cfg) and not field
+                    and not getattr(args, "previous", None))
     if usable_cache:
         exact = match_name(cache_index_read(), name)
         if exact is not None:
@@ -1636,6 +1962,12 @@ def cmd_get(args):
             fields = secret_fields(entry)
             key = resolve_name(fields, field, what="field")
             val = fields[key]
+        elif getattr(args, "previous", None):
+            past = secret_history(entry)
+            if args.previous < 1 or args.previous > len(past):
+                die(f'"{name}" has {len(past)} earlier value(s) kept. '
+                    f"See them with: envkeep history {shlex.quote(name)}")
+            val = past[args.previous - 1]["value"]
         else:
             val = secret_value(entry)
             if usable_cache:
@@ -1697,6 +2029,8 @@ def cmd_ping(args):
         key = "not passphrase-protected"
     elif session_valid():
         key = "unlocked"
+    elif auto_unlock_on(cfg) and not MANUAL_LOCK.exists():
+        key = "locked, opens automatically on the next read"
     else:
         key = "passphrase-locked"
 
@@ -1708,7 +2042,11 @@ def cmd_ping(args):
     if key == "passphrase-locked":
         blockers.append("vault key is passphrase-locked — run `envkeep unlock` in "
                         "a terminal on this Mac (or unlock in Envkeep.app); a "
-                        "non-interactive caller cannot do it")
+                        "non-interactive caller cannot do it"
+                        + (". Someone locked it on purpose, so it will not open "
+                           "automatically until they do" if auto_unlock_on(cfg) else
+                           ". `envkeep unlock --remember` makes it open by itself "
+                           "from then on"))
 
     state = {
         "tool": "envkeep",
@@ -1898,11 +2236,14 @@ def cmd_lock(args):
         pass                      # locked key: the index is all we can go on
     cache_stamp_clear()
     if key_protected(cfg):
-        clear_session()
+        manual_lock(cfg)
     log_access(cfg, "lock", f"{n} cached")
     msg = f"✓ Locked — purged {n} decrypted secret(s) from the Keychain."
     if key_protected(cfg):
         msg += " Vault key re-locked (passphrase required)."
+        if auto_unlock_on(cfg):
+            msg += (" Automatic unlocking is paused until you unlock with the "
+                    "passphrase.")
     print(msg)
 
 
@@ -1953,11 +2294,31 @@ def cmd_unlock(args):
     if not key_protected(cfg):
         info("Vault key isn't passphrase-protected — nothing to unlock.")
         return
+    if args.forget:
+        set_auto_unlock(cfg, False)
+        print("✓ The passphrase is no longer kept in the Keychain. "
+              "`envkeep unlock` will ask for it each time.")
+        return
     require_tty("unlock")
-    if not start_session(cfg, getpass.getpass("Passphrase: ")):
+    passphrase = getpass.getpass("Passphrase: ")
+    if args.remember:
+        try:
+            set_auto_unlock(cfg, True, passphrase)
+        except ValueError as e:
+            die(f"{e}.")
+        log_access(cfg, "unlock", "cli (remembered)")
+        print("✓ Unlocked. The passphrase is now in your login Keychain, and envkeep "
+              "will unlock by itself from here on — agents included.")
+        print("  `envkeep lock` pauses that until you unlock again; "
+              "`envkeep unlock --forget` turns it off.")
+        return
+    if not start_session(cfg, passphrase):
         die("wrong passphrase.")
+    MANUAL_LOCK.unlink(missing_ok=True)
     log_access(cfg, "unlock", "cli")
-    print(f"✓ Unlocked for {cfg.get('unlock_minutes', 15)} minute(s).")
+    print(f"✓ Unlocked for {cfg.get('unlock_minutes', 15)} minute(s)."
+          + ("" if auto_unlock_on(cfg) else
+             " Tired of typing it? `envkeep unlock --remember`."))
 
 
 def cmd_config(args):
@@ -2315,9 +2676,21 @@ def cmd_rm(args):
     cfg = require_config()
     git_sync_pull(cfg)
     data = decrypt_vault(cfg)
+    in_trash = match_name(data.get("trash") or {}, " ".join(args.name))
+    if args.purge and in_trash and match_name(data["secrets"], " ".join(args.name)) is None:
+        data["trash"].pop(in_trash)             # already deleted: forget it now
+        trash_purge(data)
+        encrypt_vault(cfg, data)
+        git_commit_push(cfg, f"purge {in_trash}")
+        log_access(cfg, "purge", in_trash)
+        print(f"✓ Purged {in_trash} — it can no longer be restored.")
+        return
     name = resolve_name(data["secrets"], " ".join(args.name))
     was_fresh = cache_fresh(cfg)
-    del data["secrets"][name]
+    if args.purge:
+        del data["secrets"][name]
+    else:
+        trash_put(data, name)
     encrypt_vault(cfg, data)
     kc_delete(name)
     cache_index_drop(name)
@@ -2325,7 +2698,138 @@ def cmd_rm(args):
         cache_stamp_write(cfg)
     git_commit_push(cfg, f"remove {name}")
     log_access(cfg, "remove", name)
-    print(f"✓ Removed {name}")
+    if args.purge:
+        print(f"✓ Removed {name} for good.")
+    else:
+        print(f"✓ Removed {name}")
+        info(f"  Changed your mind? `envkeep undelete {shlex.quote(name)}` "
+             f"works for {TRASH_DAYS} days.")
+
+
+@mutating
+def cmd_undelete(args):
+    """Bring back a secret removed in the last 30 days."""
+    cfg = require_config()
+    git_sync_pull(cfg)
+    data = decrypt_vault(cfg)
+    try:
+        name = trash_restore(data, " ".join(args.name))
+    except ValueError as e:
+        die(f"{e}.")
+    encrypt_vault(cfg, data)
+    git_commit_push(cfg, f"restore {name}")
+    log_access(cfg, "restore", name)
+    print(f"✓ Restored {name}")
+
+
+def cmd_trash(args):
+    """List removed secrets that can still be restored (names only)."""
+    cfg = require_config()
+    trash = decrypt_vault(cfg).get("trash") or {}
+    if not trash:
+        info("(nothing to restore)")
+        return
+    for name in sorted(trash):
+        print(f"{name}\t deleted {trash[name].get('deleted', '?')[:10]}")
+
+
+def cmd_history(args):
+    """When a secret changed, and the shape of what it was — never the values."""
+    cfg = require_config()
+    data = decrypt_vault(cfg)
+    name = resolve_name(data["secrets"], " ".join(args.name))
+    entry = data["secrets"][name]
+    log_access(cfg, "show", name)
+    print(name)
+    changed = secret_changed(entry)
+    print(f"  now   {value_shape(secret_value(entry)) if secret_value(entry) else '(none)'}"
+          + (f"   since {changed[:10]}" if changed else ""))
+    past = secret_history(entry)
+    for i, h in enumerate(past, 1):
+        print(f"  -{i}    {value_shape(h['value'])}   until {h.get('until', '?')[:10]}")
+    if not past:
+        info("  (no earlier values kept)")
+    else:
+        sys.stdout.flush()
+        info(f"\nRead an earlier value with:  envkeep get {shlex.quote(name)} --previous 1")
+
+
+@mutating
+def cmd_remind(args):
+    """Ask to be reminded to rotate a secret N days after it last changed."""
+    cfg = require_config()
+    git_sync_pull(cfg)
+    data = decrypt_vault(cfg)
+    name = resolve_name(data["secrets"], args.name)
+    if args.every.lower() in ("off", "0", "never"):
+        days = 0
+    else:
+        m = re.fullmatch(r"(\d+)\s*d?(ays?)?", args.every.strip().lower())
+        if not m or int(m.group(1)) < 1:
+            die("say how often in days, e.g. `envkeep remind NAME 90`, or `off`.")
+        days = int(m.group(1))
+    data["secrets"][name] = with_rotation(data["secrets"][name], days)
+    encrypt_vault(cfg, data)
+    git_commit_push(cfg, f"rotation reminder on {name}")
+    log_access(cfg, "remind", name)
+    if days:
+        print(f"✓ {name} is due every {days} days — next on "
+              f"{rotation_due(data['secrets'][name])}. See what's due with `envkeep due`.")
+    else:
+        print(f"✓ No rotation reminder on {name}.")
+
+
+def cmd_due(args):
+    """Secrets that are due to be rotated, soonest first."""
+    cfg = require_config()
+    data = decrypt_vault(cfg)
+    rows = []
+    for name, entry in data["secrets"].items():
+        due = rotation_due(entry)
+        if due and days_until(due) <= args.within:
+            rows.append((due, name))
+    if not rows:
+        info(f"(nothing is due in the next {args.within} days)")
+        return
+    for due, name in sorted(rows):
+        left = days_until(due)
+        when = "overdue by %d days" % -left if left < 0 else \
+            ("due today" if left == 0 else f"due in {left} days")
+        print(f"{name}\t {due}  {when}")
+
+
+def cmd_run(args):
+    """Run a command with a project's secrets in its environment.
+
+        envkeep run my-app -- npm start
+
+    The values go straight from the vault into the child process. Nothing is
+    printed, nothing is written to disk, and nothing lands in the calling
+    shell — or in the transcript of the agent that typed it.
+    """
+    cfg = require_config()
+    maybe_autolock(cfg)
+    command = list(args.command)
+    if command[:1] == ["--"]:
+        command = command[1:]
+    if not command:
+        die("nothing to run. Usage: envkeep run PROJECT -- COMMAND [ARGS…]")
+    data = decrypt_vault(cfg)
+    env = dict(os.environ)
+    found = 0
+    for prefix in args.prefix.split(","):
+        pfx = path_parts(prefix)
+        for n, v in sorted(data["secrets"].items()):
+            if under_prefix(n, prefix) and secret_value(v) != "":
+                env["_".join(path_parts(n)[len(pfx):])] = secret_value(v)
+                found += 1
+    if not found:
+        die(f"no secrets under '{args.prefix}'. Try `envkeep folders`.")
+    log_access(cfg, "run", f"{args.prefix} ({found})")
+    try:
+        os.execvpe(command[0], command, env)
+    except OSError as e:
+        die(f"could not run {command[0]}: {e.strerror or e}", 127)
 
 
 @mutating
@@ -2587,7 +3091,13 @@ def cmd_remove_member(args):
 
 @mutating
 def cmd_rotate_identity(args):
-    """Generate a fresh vault key, update recipients, and re-encrypt the vault."""
+    """Generate a fresh vault key, update recipients, and re-encrypt the vault.
+
+    Everything that can fail — the prompts, key generation, the re-encryption
+    and its read-back check — happens before the old key is let go. If any
+    step fails, recipients.txt and the key files are put back exactly as they
+    were, so a typo in a prompt can never leave a vault nobody can write to.
+    """
     cfg = require_config()
     need("age")
     need("age-keygen")
@@ -2595,6 +3105,10 @@ def cmd_rotate_identity(args):
     data = decrypt_vault(cfg)                 # decrypt with the current key first
     old_pub = age_pubkey()
     was_protected = key_protected(cfg)
+    new_pass = None
+    if was_protected:                         # ask before anything is touched
+        require_tty("rotate-identity")
+        new_pass = ask_new_passphrase("New passphrase for the rotated key: ")
 
     tmpdir = Path(tempfile.mkdtemp())
     tmp = tmpdir / "newid.txt"
@@ -2604,43 +3118,90 @@ def cmd_rotate_identity(args):
     new_pub = subprocess.run(["age-keygen", "-y", str(tmp)],
                              capture_output=True, text=True).stdout.strip()
 
-    # swap our public key in recipients (old -> new)
     rf = recipients_file(cfg)
-    lines = rf.read_text().splitlines() if rf.exists() else []
-    out, replaced = [], False
-    for line in lines:
-        if old_pub in line:
-            out.append(line.replace(old_pub, new_pub)); replaced = True
-        else:
-            out.append(line)
-    if not replaced:
-        out.append(f"{getpass.getuser()} = {new_pub}")
-    rf.write_text("\n".join(out) + "\n")
+    watched = [rf, IDENTITY_FILE, ENC_IDENTITY, SESSION_ID, SESSION_EXP]
+    saved = {p: (p.read_bytes() if p.exists() else None) for p in watched}
 
-    # install the new identity (re-protect with a passphrase if it was protected)
-    if was_protected:
-        require_tty("rotate-identity")
-        p1 = ask_new_passphrase("New passphrase for the rotated key: ")
-        if not encrypt_identity(p1, src=tmp):
-            die("failed to encrypt the new key.")
-        clear_session()
-        if not start_session(cfg, p1):
-            die("the rotated key did not read back.")
-    else:
-        shutil.copy(tmp, IDENTITY_FILE)
-        IDENTITY_FILE.chmod(0o600)
+    def put_back():
+        for path, content in saved.items():
+            if content is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(content)
+                if path != rf:
+                    path.chmod(0o600)
+
     try:
-        tmp.unlink(); tmpdir.rmdir()
-    except OSError:
-        pass
+        # swap our public key in recipients (old -> new)
+        lines = rf.read_text().splitlines() if rf.exists() else []
+        out, replaced = [], False
+        for line in lines:
+            if old_pub in line:
+                out.append(line.replace(old_pub, new_pub)); replaced = True
+            else:
+                out.append(line)
+        if not replaced:
+            out.append(f"{getpass.getuser()} = {new_pub}")
+        rf.write_text("\n".join(out) + "\n")
 
-    encrypt_vault(cfg, data)                  # re-encrypt to the updated recipients
+        # install the new identity (re-protected with a passphrase if it was)
+        if was_protected:
+            if not encrypt_identity(new_pass, src=tmp):
+                die("failed to encrypt the new key.")
+            clear_session()
+            if not start_session(cfg, new_pass):
+                die("the rotated key did not read back.")
+        else:
+            shutil.copy(tmp, IDENTITY_FILE)
+            IDENTITY_FILE.chmod(0o600)
+        # re-encrypt to the updated recipients; this also proves the new key
+        # can read the result before the old vault is replaced
+        if os.environ.get("ENVKEEP_TEST_FAIL_ROTATE"):
+            die("simulated failure while re-encrypting")
+        encrypt_vault(cfg, data)
+    except BaseException:
+        put_back()
+        info("Nothing was changed: the old key and recipients are back in place.")
+        raise
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+    if was_protected and auto_unlock_on(cfg):
+        kc_set("passphrase", new_pass, UNLOCK_KC_SERVICE)
     git_commit_push(cfg, "rotate identity key")
     log_access(cfg, "rotate-identity")
     print("✓ Rotated your vault key and re-encrypted the vault.")
     print(f"  old: {old_pub}")
     print(f"  new: {new_pub}")
     print("  If the old key may be compromised, rotate the secret VALUES too.")
+
+
+REENTER_HTML = """<!doctype html><meta charset="utf-8"><title>Envkeep</title>
+<p style="font:14px -apple-system,system-ui,sans-serif;margin:48px">Open Envkeep from
+the app, or use the link that <code>envkeep gui</code> printed. It carries the session token.</p>
+<script nonce="__NONCE__">try{var t=sessionStorage.getItem('envkeep-token');
+if(t&&!/[?&]token=/.test(location.search))location.replace('/?token='+encodeURIComponent(t)+location.hash);
+}catch(e){}</script>"""
+
+TOTP_KC_SERVICE = KEYCHAIN_SERVICE + "-totp"
+
+
+def totp_secret(cfg: dict) -> str:
+    """The 2FA secret. On a Mac it lives in the Keychain and config.json only
+    records that 2FA is on, so a copy of the config file gives nothing away."""
+    v = cfg.get("totp")
+    if v is True:
+        return kc_get("secret", TOTP_KC_SERVICE) or ""
+    return v or ""
+
+
+def totp_store(cfg: dict, secret: str):
+    if HAVE_KEYCHAIN:
+        kc_set("secret", secret, TOTP_KC_SERVICE)
+        if kc_get("secret", TOTP_KC_SERVICE) == secret:
+            cfg["totp"] = True
+            return
+    cfg["totp"] = secret
 
 
 def cmd_gui(args):
@@ -2653,6 +3214,21 @@ def cmd_gui(args):
     bound = {"port": port}          # --port 0 picks a real one; filled in below
     # session state for the 2FA unlock gate (per server process)
     state = {"totp_unlocked_until": 0.0, "pending_totp": None}
+
+    def refresh_cfg():
+        """Pick up settings changed by the CLI since this server started, so a
+        later save from the app cannot write an older copy back over them."""
+        try:
+            disk = load_config()
+        except (OSError, ValueError):
+            return
+        if disk:
+            cfg.update(disk)
+            for k in set(cfg) - set(disk):
+                cfg.pop(k, None)
+    if isinstance(cfg.get("totp"), str) and HAVE_KEYCHAIN:
+        totp_store(cfg, cfg["totp"])      # move an older plain-text secret out
+        save_config(cfg)
 
     def totp_locked() -> bool:
         return bool(cfg.get("totp")) and time.time() > state["totp_unlocked_until"]
@@ -2681,10 +3257,12 @@ def cmd_gui(args):
         def log_message(self, *a):  # silence
             pass
 
-        def _send(self, code, body, ctype="application/json"):
+        def _send(self, code, body, ctype="application/json", csp=None):
             data = body if isinstance(body, bytes) else body.encode()
             self.send_response(code)
             self.send_header("Content-Type", ctype)
+            if csp:
+                self.send_header("Content-Security-Policy", csp)
             self.send_header("Content-Length", str(len(data)))
             # never let a secret-bearing response sit in a cache or be framed
             self.send_header("Cache-Control", "no-store, max-age=0")
@@ -2703,21 +3281,36 @@ def cmd_gui(args):
             # to any local process that asks would give away every secret.
             if path == "/":
                 if not authed(self):
-                    self._send(403, "envkeep: open the link printed by "
-                               "`envkeep gui` — it carries the session token.",
-                               "text/plain")
+                    # No token: nothing privileged is sent. A tab that was let
+                    # in earlier still holds the token in its session storage
+                    # and uses it to come back (this is what Reload does).
+                    nonce = _stdlib_secrets.token_urlsafe(16)
+                    self._send(403, REENTER_HTML.replace("__NONCE__", nonce), "text/html",
+                               csp=f"default-src 'none'; script-src 'nonce-{nonce}'; "
+                                   "style-src 'unsafe-inline'; frame-ancestors 'none'")
                     return
-                self._send(200, INDEX_HTML.replace("__TOKEN__", token),
-                           "text/html")
+                # Only this page's own script may run, and it may only talk to
+                # this server: nothing injected into the page can execute or
+                # send a value anywhere else.
+                nonce = _stdlib_secrets.token_urlsafe(16)
+                self._send(200, INDEX_HTML.replace("__TOKEN__", token)
+                           .replace("__NONCE__", nonce), "text/html",
+                           csp=("default-src 'none'; "
+                                f"script-src 'nonce-{nonce}'; "
+                                "style-src 'unsafe-inline'; connect-src 'self'; "
+                                "img-src 'self' data:; base-uri 'none'; "
+                                "form-action 'none'; frame-ancestors 'none'"))
                 return
             if not authed(self):
                 self._send(403, json.dumps({"error": "forbidden"}))
                 return
+            refresh_cfg()
             if path == "/api/status":
                 self._send(200, json.dumps({
                     "version": __version__,
                     "key_protected": key_protected(cfg),
-                    "key_locked": key_protected(cfg) and not session_valid(),
+                    "key_locked": key_protected(cfg) and not (
+                        session_valid() or try_auto_unlock(cfg)),
                     "totp": bool(cfg.get("totp"))}))
                 return
             try:
@@ -2729,8 +3322,20 @@ def cmd_gui(args):
                          # field names and notes — never a value
                          "meta": {n: {"fields": sorted(secret_fields(v)),
                                       "notes": secret_notes(v),
-                                      "value": bool(secret_value(v))}
+                                      "value": bool(secret_value(v)),
+                                      "history": len(secret_history(v)),
+                                      "changed": secret_changed(v),
+                                      "rotate_days": secret_rotate_days(v),
+                                      "due": rotation_due(v)}
                                   for n, v in data["secrets"].items()},
+                         # removed secrets that can still be restored (names only)
+                         "trash": sorted(
+                             ({"name": n, "deleted": i.get("deleted", "")}
+                              for n, i in (data.get("trash") or {}).items()),
+                             key=lambda x: x["deleted"], reverse=True),
+                         "trash_days": TRASH_DAYS,
+                         "sync": read_state(SYNC_STATE),
+                         "backup": backup_status(cfg),
                          "git": is_git_repo(cfg),
                          "cache": cfg.get("cache", "none"),
                          "members": read_recipients(cfg),
@@ -2756,6 +3361,9 @@ def cmd_gui(args):
                         {"name": name,
                          "value": secret_value(entry),
                          "shape": value_shape(secret_value(entry)),
+                         "history": [{"value": h["value"], "until": h.get("until", ""),
+                                      "shape": value_shape(h["value"])}
+                                     for h in secret_history(entry)],
                          "notes": secret_notes(entry),
                          "fields": secret_fields(entry),
                          "tags": secret_tags(entry)}))
@@ -2785,6 +3393,8 @@ def cmd_gui(args):
                         "totp_enabled": bool(cfg.get("totp")),
                         "unlock_minutes": cfg.get("unlock_minutes", 15),
                         "key_protected": key_protected(cfg),
+                        "auto_unlock": auto_unlock_on(cfg),
+                        "keychain": HAVE_KEYCHAIN,
                         "pubkey": pub,
                         "identity": str(IDENTITY_FILE),
                         "vault_dir": cfg.get("vault_dir", ""),
@@ -2811,6 +3421,7 @@ def cmd_gui(args):
                 self._send(409, json.dumps({"error": str(e)}))
 
         def _post(self):
+            refresh_cfg()
             if not authed(self):
                 self._send(403, json.dumps({"error": "forbidden"}))
                 return
@@ -2841,6 +3452,8 @@ def cmd_gui(args):
                     tags = payload.get("tags")
                     if notes is not None or fields is not None or tags is not None:
                         entry = with_meta(entry, notes=notes, fields=fields, tags=tags)
+                    if payload.get("rotate_days") is not None:
+                        entry = with_rotation(entry, max(0, int(payload["rotate_days"])))
                     # a value is optional — a login is fields, a runbook is a
                     # note — but an entry has to hold something
                     if not (secret_value(entry) or secret_fields(entry)
@@ -2883,7 +3496,9 @@ def cmd_gui(args):
                     name = payload["name"]
                     git_sync_pull(cfg)
                     data = decrypt_vault(cfg)
-                    data["secrets"].pop(name, None)
+                    if name not in data["secrets"]:
+                        raise ValueError(f'no secret named "{name}"')
+                    trash_put(data, name)             # restorable for TRASH_DAYS
                     was_fresh = cache_fresh(cfg)
                     encrypt_vault(cfg, data)
                     kc_delete(name)
@@ -2892,6 +3507,28 @@ def cmd_gui(args):
                         cache_stamp_write(cfg)
                     git_commit_push(cfg, f"delete {name} (gui)")
                     log_access(cfg, "remove", name, "gui")
+                    self._send(200, json.dumps({"ok": True}))
+                    return
+                if path == "/api/undelete":
+                    git_sync_pull(cfg)
+                    data = decrypt_vault(cfg)
+                    name = trash_restore(data, payload.get("name") or "")
+                    encrypt_vault(cfg, data)
+                    git_commit_push(cfg, f"restore {name} (gui)")
+                    log_access(cfg, "restore", name, "gui")
+                    self._send(200, json.dumps({"ok": True, "name": name}))
+                    return
+                if path == "/api/purge":
+                    git_sync_pull(cfg)
+                    data = decrypt_vault(cfg)
+                    name = payload.get("name") or ""
+                    if name not in (data.get("trash") or {}):
+                        raise ValueError(f'"{name}" is not waiting to be restored')
+                    data["trash"].pop(name)
+                    trash_purge(data)
+                    encrypt_vault(cfg, data)
+                    git_commit_push(cfg, f"purge {name} (gui)")
+                    log_access(cfg, "purge", name, "gui")
                     self._send(200, json.dumps({"ok": True}))
                     return
                 if path == "/api/lock":
@@ -2903,7 +3540,7 @@ def cmd_gui(args):
                     except Locked:
                         pass
                     cache_stamp_clear()
-                    clear_session()                      # re-lock the passphrase key
+                    manual_lock(cfg)                     # re-lock; holds auto-unlock off
                     state["totp_unlocked_until"] = 0.0    # re-require a 2FA code
                     log_access(cfg, "lock", f"{n} cached", "gui")
                     self._send(200, json.dumps({
@@ -2949,7 +3586,7 @@ def cmd_gui(args):
                         raise ValueError("run setup first")
                     if not totp_verify(pend, payload.get("code")):
                         raise ValueError("incorrect code — try again")
-                    cfg["totp"] = pend
+                    totp_store(cfg, pend)
                     state["pending_totp"] = None
                     state["totp_unlocked_until"] = time.time() + cfg.get("unlock_minutes", 15) * 60
                     save_config(cfg)
@@ -2959,9 +3596,10 @@ def cmd_gui(args):
                 if path == "/api/totp/disable":
                     if not cfg.get("totp"):
                         raise ValueError("2FA is not enabled")
-                    if not totp_verify(cfg["totp"], payload.get("code")):
+                    if not totp_verify(totp_secret(cfg), payload.get("code")):
                         raise ValueError("incorrect code")
                     cfg.pop("totp", None)
+                    kc_delete("secret", TOTP_KC_SERVICE)
                     save_config(cfg)
                     log_access(cfg, "2fa-disable", "", "gui")
                     self._send(200, json.dumps({"ok": True}))
@@ -2970,7 +3608,7 @@ def cmd_gui(args):
                     if not cfg.get("totp"):
                         self._send(200, json.dumps({"ok": True}))
                         return
-                    if not totp_verify(cfg["totp"], payload.get("code")):
+                    if not totp_verify(totp_secret(cfg), payload.get("code")):
                         raise ValueError("incorrect code")
                     mins = cfg.get("unlock_minutes", 15)
                     state["totp_unlocked_until"] = time.time() + mins * 60
@@ -3031,8 +3669,25 @@ def cmd_gui(args):
                         return
                     if not start_session(cfg, payload.get("passphrase", "")):
                         raise ValueError("wrong passphrase")
+                    MANUAL_LOCK.unlink(missing_ok=True)
                     log_access(cfg, "unlock", "gui")
                     self._send(200, json.dumps({"ok": True}))
+                    return
+                if path == "/api/auto-unlock":
+                    set_auto_unlock(cfg, bool(payload.get("on")),
+                                    payload.get("passphrase", ""))
+                    log_access(cfg, "auto-unlock", "on" if payload.get("on") else "off", "gui")
+                    self._send(200, json.dumps({"ok": True, "auto_unlock": auto_unlock_on(cfg)}))
+                    return
+                if path == "/api/backup/config":
+                    b = dict(backup_settings(cfg))
+                    if "auto" in payload:
+                        b["auto"] = bool(payload["auto"])
+                    if "keep" in payload:
+                        b["keep"] = max(1, int(payload["keep"]))
+                    cfg["backup"] = b
+                    save_config(cfg)
+                    self._send(200, json.dumps(backup_status(cfg)))
                     return
                 if path == "/api/protect-key":
                     protect_key(cfg, payload.get("passphrase", ""))
@@ -3261,6 +3916,10 @@ INDEX_HTML = r"""<!doctype html>
   .notes{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink-2);margin:0}
   .hint{font-size:12px;color:var(--muted);margin:6px 0 0}
   .hint.warn{color:var(--warn);font-weight:600}
+  .chip.due{border-color:var(--warn);color:var(--warn);background:var(--warn-wash)}
+  .nav-item.alert{color:var(--warn)}
+  .cmd code.late{color:var(--warn)}
+  select.field{appearance:auto;max-width:260px}
 
   /* edit form */
   .form label{display:block;font-size:12.5px;font-weight:600;color:var(--ink-2);margin:16px 0 5px}
@@ -3410,9 +4069,16 @@ INDEX_HTML = r"""<!doctype html>
 <div id="overlay"></div>
 <div class="toast" id="toast" role="status"></div>
 
-<script>
+<script nonce="__NONCE__">
 "use strict";
 const TOKEN="__TOKEN__";
+// Keep the token out of the address bar and the browser's history. This tab's
+// session storage holds it so that a reload can find its way back in.
+try{sessionStorage.setItem('envkeep-token',TOKEN);
+  const u=new URL(location.href);
+  if(u.searchParams.has('token')){u.searchParams.delete('token');
+    history.replaceState(null,'',u.pathname+u.search+u.hash);}
+}catch(e){}
 const NATIVE=!!(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.copyText);
 const HIDE_AFTER=60;                       // seconds a revealed value stays on screen
 const $=s=>document.querySelector(s);
@@ -3452,11 +4118,14 @@ const I={
   bad:svg('<circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5v.5"/>'),
   note:svg('<path d="M5 4h14v16H5zM9 9h6M9 13h6"/>',13),
   rows:svg('<path d="M4 7h16M4 12h16M4 17h10"/>',13),
+  turn:svg('<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>'),
 };
 
 /* ---------- state ---------- */
 const S={
-  view:'secrets',          // secrets | activity | settings
+  view:'secrets',          // secrets | trash | activity | settings
+  due:false,               // only secrets that are due to be rotated
+  histOpen:null,           // secret whose earlier values are listed
   project:null,            // null = all projects, '' = no project
   tags:new Set(),          // a secret must carry all of these
   q:'',
@@ -3525,6 +4194,13 @@ const names=()=>S.data?S.data.secrets:[];
 const tagsOf=n=>(S.data&&S.data.tags[n])||[];
 const metaOf=n=>(S.data&&S.data.meta&&S.data.meta[n])||{fields:[],notes:'',value:true};
 const hasValue=n=>metaOf(n).value!==false;
+const DUE_SOON=14;                         // days ahead that count as "due"
+const dueIn=n=>{const d=metaOf(n).due;if(!d)return null;
+  return Math.round((new Date(d+'T00:00:00')-new Date(new Date().toDateString()))/864e5);};
+const isDue=n=>{const d=dueIn(n);return d!=null&&d<=DUE_SOON;};
+const dueText=d=>d<0?'Overdue by '+plural(-d,'day'):d===0?'Due today':'Due in '+plural(d,'day');
+const fmtDay=t=>{try{return new Intl.DateTimeFormat(undefined,{dateStyle:'medium'}).format(new Date(t));}catch(e){return t||'';}};
+const fmtWhen=t=>{try{return new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(new Date(t));}catch(e){return t||'';}};
 function grow(ta){ta.style.height='auto';ta.style.height=(ta.scrollHeight+2)+'px';}
 function projects(){const m={};for(const n of names()){const f=folderOf(n);m[f]=(m[f]||0)+1;}return m;}
 function allTags(){const m={};for(const n of names())for(const t of tagsOf(n))m[t]=(m[t]||0)+1;return m;}
@@ -3532,6 +4208,7 @@ function visible(){
   const q=S.q.toLowerCase();
   return names().filter(n=>
     (S.project==null||folderOf(n)===S.project)
+    &&(!S.due||isDue(n))
     &&[...S.tags].every(t=>tagsOf(n).includes(t))
     &&(!q||n.toLowerCase().includes(q)||tagsOf(n).some(t=>t.includes(q))
        ||metaOf(n).fields.some(f=>f.toLowerCase().includes(q))));
@@ -3609,6 +4286,17 @@ function askCode(title,body,action){
   inp.focus();return p.then(v=>v==null?null:v);
 }
 
+function askPass(title,body,action){
+  const inp=h('input',{class:'field',type:'password',autocomplete:'off',placeholder:'Passphrase','aria-label':'Passphrase'});
+  const go=()=>{if(inp.value)closeOverlay(inp.value);};
+  inp.addEventListener('keydown',e=>{if(e.key==='Enter')go();});
+  const p=overlay(h('div',{class:'dialog',role:'dialog','aria-label':title},
+    h('h2',null,title),h('p',null,body),inp,
+    h('div',{class:'dialog-actions'},h('button',{class:'btn quiet',onclick:()=>closeOverlay()},'Cancel'),
+      h('button',{class:'btn primary',onclick:go},action))));
+  inp.focus();return p.then(v=>v==null?null:v);
+}
+
 /* ---------- routing: the hash is the state worth keeping across a reload ---------- */
 function writeHash(){
   const p=new URLSearchParams();
@@ -3616,20 +4304,22 @@ function writeHash(){
     if(S.project!=null)p.set('p',S.project);
     if(S.tags.size)p.set('t',[...S.tags].join(','));
     if(S.sel)p.set('s',S.sel);
+    if(S.due)p.set('d','1');
   }
   const hsh='#'+S.view+(p.toString()?'?'+p:'');
   if(location.hash!==hsh)history.replaceState(null,'',location.pathname+location.search+hsh);
 }
 function readHash(){
   const m=location.hash.slice(1).split('?');
-  S.view=['secrets','activity','settings'].includes(m[0])?m[0]:'secrets';
+  S.view=['secrets','trash','activity','settings'].includes(m[0])?m[0]:'secrets';
   const p=new URLSearchParams(m[1]||'');
   S.project=p.has('p')?p.get('p'):null;
   S.tags=new Set((p.get('t')||'').split(',').filter(Boolean));
   S.sel=p.get('s')||null;
+  S.due=p.has('d');
 }
 window.addEventListener('hashchange',()=>{readHash();S.mode='view';render();});
-function go(view,patch){S.view=view;S.mode='view';Object.assign(S,patch||{});render();}
+function go(view,patch){S.view=view;S.mode='view';S.due=false;Object.assign(S,patch||{});render();}
 
 /* ---------- sidebar ---------- */
 function navItem(icon,label,count,current,onclick){
@@ -3639,8 +4329,11 @@ function navItem(icon,label,count,current,onclick){
 function renderSidebar(){
   const inSecrets=S.view==='secrets';
   const nav=$('#nav');nav.replaceChildren(
-    navItem(I.all,'All secrets',names().length,inSecrets&&S.project==null&&!S.tags.size,
+    navItem(I.all,'All secrets',names().length,inSecrets&&S.project==null&&!S.tags.size&&!S.due,
       ()=>go('secrets',{project:null,tags:new Set(),sel:null})));
+  const due=names().filter(isDue).length;
+  if(due)nav.append(navItem(I.turn,'Due to rotate',due,inSecrets&&S.due,
+    ()=>go('secrets',{project:null,tags:new Set(),sel:null,due:true})));
   const pr=projects(),named=Object.keys(pr).filter(Boolean).sort();
   if(named.length||pr['']!=null){
     nav.append(h('h2',null,'Projects'));
@@ -3657,7 +4350,12 @@ function renderSidebar(){
       go('secrets',{tags:next,sel:null});}));
   }
   const n=S.data?S.data.members.length:0;
+  const d=S.data||{},gone=(d.trash||[]).length,alerts=[];
+  if(d.sync&&d.sync.ok===false)alerts.push('Sync needs attention');
+  if(d.backup&&d.backup.error)alerts.push('Backup needs attention');
   $('#sideFoot').replaceChildren(
+    ...alerts.map(a=>{const b=navItem(I.bad,a,null,false,()=>go('settings'));b.classList.add('alert');return b;}),
+    gone?navItem(I.trash,'Recently deleted',gone,S.view==='trash',()=>go('trash')):'',
     navItem(I.clock,'Activity',null,S.view==='activity',()=>go('activity')),
     navItem(I.gear,'Settings',null,S.view==='settings',()=>go('settings')),
     navItem(I.lock,'Lock',null,false,lock),
@@ -3683,7 +4381,7 @@ function paintRows(){
   const body=$('#rows'),scope=$('#scope');if(!body)return;
   const rows=visible().sort((a,b)=>a.localeCompare(b));
   // scope line: what is being shown, and the one-line way to load it in a shell
-  const bits=[h('b',null,S.project==null?'All secrets':(S.project||'No project')),plural(rows.length,'secret')];
+  const bits=[h('b',null,S.due?'Due to rotate':S.project==null?'All secrets':(S.project||'No project')),plural(rows.length,'secret')];
   scope.replaceChildren(...bits.map((b,i)=>i?h('span',null,b):b));
   for(const t of S.tags)scope.append(h('button',{class:'chip on',title:'Remove this filter',
     onclick:()=>{const n=new Set(S.tags);n.delete(t);go('secrets',{tags:n});}},'#'+t,h('span',{html:svg('<path d="M6 6l12 12M18 6 6 18"/>',10)})));
@@ -3714,9 +4412,10 @@ function paintRows(){
     tg.forEach(t=>meta.append(h('span',{class:'chip'+(S.tags.has(t)?' on':'')},'#'+t)));
     if(m.fields.length)meta.append(h('span',{title:m.fields.join(', '),html:I.rows}),h('span',null,plural(m.fields.length,'field')));
     if(m.notes)meta.append(h('span',{title:'Has notes',html:I.note}));
+    if(isDue(n))meta.append(h('span',{class:'chip due'},dueText(dueIn(n))));
     const row=h('div',{class:'row',role:'option',tabIndex:0,'aria-selected':S.sel===n?'true':'false','data-name':n,
       onclick:()=>select(n),onkeydown:e=>{if(e.key==='Enter'){e.preventDefault();select(n);}}},
-      h('div',{class:'txt'},h('div',{class:'key'},keyOf(n)),tg.length||m.fields.length||m.notes?meta:null),
+      h('div',{class:'txt'},h('div',{class:'key'},keyOf(n)),meta.childNodes.length?meta:null),
       hasValue(n)?h('button',{class:'icon quick',title:'Copy value',html:I.copy,
         onclick:e=>{e.stopPropagation();copyValue(n);}}):null);
     body.append(row);
@@ -3777,17 +4476,43 @@ function renderDetail(){
     }))));
   }
   if(m.notes)kids.push(h('div',{class:'sect'},h('h3',null,'Notes'),h('p',{class:'notes'},m.notes)));
+  kids.push(historySection(n,m,o));
 
   const cmds=hasValue(n)?[['Read it',getCmd(n)],['Export it',exportCmd(n)]]:[];
+  if(hasValue(n)&&f)cmds.push(['Run with '+f,'envkeep run '+shq(f)+' -- your-command']);
   if(hasValue(n)&&m.fields.length)cmds.push(['Read a field',getCmd(n)+' --field '+shq(m.fields[0])]);
   if(!hasValue(n))m.fields.forEach(k=>cmds.push([k,getCmd(n)+' --field '+shq(k)]));
   if(!hasValue(n)&&m.notes)cmds.push(['Its note','envkeep note '+shq(n)]);
   if(cmds.length)kids.push(h('div',{class:'sect'},h('h3',null,'For your coding agent'),
     h('div',{class:'kv'},cmds.map(([what,c])=>h('div',{class:'cmd'},h('span',{class:'what'},what),
       h('code',{title:c},c),h('button',{class:'icon',title:'Copy command',html:I.copy,onclick:()=>copy(c,'Copied the command')})))),
-    h('p',{class:'hint'},'These print the value on demand. Nothing is written to disk in plain text.')));
+    h('p',{class:'hint'},'These read the value on demand. Nothing is written to disk in plain text, and envkeep run never prints it at all.')));
 
   pane.replaceChildren(head,h('div',{class:'pane-body'},h('div',{class:'wrap'},kids)));
+}
+function historySection(n,m,o){
+  const lines=[];
+  if(m.changed)lines.push(h('div',{class:'cmd'},h('span',{class:'what'},'Last changed'),h('code',null,fmtDay(m.changed))));
+  if(m.rotate_days){const d=dueIn(n);
+    lines.push(h('div',{class:'cmd'},h('span',{class:'what'},'Rotate'),
+      h('code',{class:d!=null&&d<=0?'late':null},'Every '+m.rotate_days+' days. '+(d==null?'':d>DUE_SOON?'Next on '+fmtDay(m.due+'T00:00:00'):dueText(d)))));}
+  if(m.history){
+    const past=o&&S.histOpen===n?(o.d.history||[]):null;
+    lines.push(h('div',{class:'cmd'},h('span',{class:'what'},'Earlier values'),h('code',null,m.history+' kept'),
+      h('button',{class:'btn sm',onclick:async()=>{
+        try{if(past){S.histOpen=null;}else{await opened(n,'reveal');S.histOpen=n;}renderDetail();}catch(e){fail(e);}}},past?'Hide':'Show')));
+    if(past)for(const p of past)lines.push(h('div',{class:'cmd'},h('span',{class:'what'},'Until '+fmtDay(p.until)),
+      h('code',{title:p.shape},p.shape),
+      h('button',{class:'icon',title:'Copy this earlier value',html:I.copy,onclick:()=>copy(p.value,'Copied the earlier value',true)}),
+      h('button',{class:'btn sm',title:'Make this the value again',onclick:()=>restoreValue(n,p)},'Use again')));
+  }
+  return lines.length?h('div',{class:'sect'},h('h3',null,'History'),h('div',{class:'kv'},lines)):null;
+}
+async function restoreValue(n,p){
+  if(!await confirmBox('Use the earlier value again?',
+    'The current value of '+keyOf(n)+' moves into its history, so this can be undone the same way.','Use earlier value'))return;
+  try{await api('/api/set',{name:n,value:p.value});forget(n);S.histOpen=null;
+    toast('The earlier value is back in place');await load();}catch(e){fail(e);}
 }
 async function toggleValue(n){
   if(!hasValue(n))return;
@@ -3803,19 +4528,40 @@ async function toggleField(n,k){
 async function removeSecret(n){
   const more=S.data.members.length>1?' for everyone with access':'';
   if(!await confirmBox('Delete '+keyOf(n)+'?',
-    'This removes '+n+more+'. If the key was ever shared, revoke it with the provider too.','Delete secret',true))return;
-  try{await api('/api/delete',{name:n});forget(n);S.sel=null;toast('Deleted '+keyOf(n));await load();}catch(e){fail(e);}
+    'This removes '+n+more+'. It can be restored for '+(S.data.trash_days||30)+' days from Recently deleted. If the key was ever shared, revoke it with the provider too.','Delete secret',true))return;
+  try{await api('/api/delete',{name:n});forget(n);S.sel=null;
+    toast('Deleted '+keyOf(n)+'. Restore it from Recently deleted.');await load();}catch(e){fail(e);}
+}
+
+/* ---------- recently deleted ---------- */
+function renderTrash(){
+  const items=(S.data&&S.data.trash)||[],days=(S.data&&S.data.trash_days)||30;
+  const body=h('div',{class:'pane-body'});
+  if(!items.length)body.append(h('div',{class:'blank'},h('strong',null,'Nothing to restore'),
+    'A deleted secret waits here for '+days+' days.'));
+  else body.append(h('div',{class:'settings'},h('section',null,
+    h('p',{class:'lede'},'Deleted secrets stay inside the encrypted vault for '+days+' days. After that they are gone for good.'),
+    h('div',{class:'kv'},items.map(t=>h('div',{class:'cmd'},
+      h('span',{class:'what'},'Deleted '+fmtDay(t.deleted)),h('code',{title:t.name},t.name),
+      h('button',{class:'btn sm',onclick:async()=>{
+        try{const r=await api('/api/undelete',{name:t.name});toast('Restored '+keyOf(r.name));
+          await load(true);go('secrets',{project:null,tags:new Set(),sel:r.name});}catch(e){fail(e);}}},'Restore'),
+      h('button',{class:'icon danger',title:'Delete forever',html:I.trash,onclick:async()=>{
+        if(!await confirmBox('Delete '+keyOf(t.name)+' forever?','After this there is no way to bring '+t.name+' back.','Delete forever',true))return;
+        try{await api('/api/purge',{name:t.name});toast('Deleted '+keyOf(t.name)+' for good');await load(true);
+          if((S.data.trash||[]).length)render();else go('secrets');}catch(e){fail(e);}}})))))));
+  return h('section',{class:'pane page'},h('div',{class:'pane-head'},h('h1',null,'Recently deleted')),body);
 }
 
 /* ---------- new / edit ---------- */
 let form=null;
-function startNew(){form={name:'',folder:S.project||'',value:'',tags:'',notes:'',fields:[]};
+function startNew(){form={name:'',folder:S.project||'',value:'',tags:'',notes:'',fields:[],rotate:0};
   S.view='secrets';S.mode='new';render();$('#main').classList.add('has-sel');
   setTimeout(()=>{const e=$(form.folder?'#f_name':'#f_folder');if(e)e.focus();},30);}
 async function startEdit(n){
   try{const d=await fetchSecret(n,'edit');
     form={orig:n,name:keyOf(n),folder:folderOf(n),value:d.value,tags:(d.tags||[]).join(' '),
-      notes:d.notes||'',fields:Object.entries(d.fields||{})};
+      notes:d.notes||'',fields:Object.entries(d.fields||{}),rotate:metaOf(n).rotate_days||0};
     S.mode='edit';renderDetail();setTimeout(()=>{const e=$('#f_value');if(e)e.focus();},30);
   }catch(e){fail(e);}
 }
@@ -3863,6 +4609,11 @@ function editForm(){
     h('label',{for:'f_notes'},'Notes ',h('small',null,'never loaded into your shell')),
     h('textarea',{class:'area',id:'f_notes',placeholder:'Rotate quarterly. Owned by payments.',value:form.notes,
       style:'min-height:96px',oninput:e=>{form.notes=e.target.value;}}),
+    h('label',{for:'f_rotate'},'Remind me to rotate ',h('small',null,'counted from the last time the value changed')),
+    h('select',{class:'field',id:'f_rotate',onchange:e=>{form.rotate=parseInt(e.target.value,10)||0;}},
+      [[0,'Never'],[30,'Every 30 days'],[60,'Every 60 days'],[90,'Every 90 days'],[180,'Every 180 days'],[365,'Every year']]
+        .concat([0,30,60,90,180,365].includes(form.rotate)?[]:[[form.rotate,'Every '+form.rotate+' days']])
+        .map(([v,l])=>h('option',{value:String(v),selected:v===form.rotate},l))),
     h('div',{class:'form-actions'},
       h('button',{class:'btn primary',id:'f_save'},isNew?'Add secret':'Save changes'),
       h('button',{class:'btn quiet',type:'button',onclick:cancel},'Cancel'),
@@ -3889,7 +4640,7 @@ async function saveForm(){
     const isNew=S.mode==='new';
     if(isNew&&names().includes(full))throw new Error(full+' already exists. Open it to edit it.');
     if(!isNew&&full!==form.orig){full=(await api('/api/rename',{from:form.orig,to:full})).name;forget(form.orig);}
-    await api('/api/set',{name:full,value:form.value,notes:form.notes,fields,tags});
+    await api('/api/set',{name:full,value:form.value,notes:form.notes,fields,tags,rotate_days:form.rotate||0});
     forget(full);S.mode='view';S.sel=full;form=null;
     if(S.project!=null&&folderOf(full)!==S.project)S.project=folderOf(full);
     toast(isNew?'Added '+keyOf(full):'Saved '+keyOf(full));
@@ -3902,9 +4653,10 @@ const ACT={get:'Read',reveal:'Revealed',add:'Added',update:'Changed',remove:'Del
   note:'Note changed',tag:'Tags changed',rename:'Renamed',import:'Imported',lock:'Locked',unlock:'Unlocked',
   autolock:'Auto-locked',sync:'Synced','add-member':'Member added','remove-member':'Member removed',
   'rotate-identity':'Key rotated','protect-key':'Passphrase set','unprotect-key':'Passphrase removed',
-  '2fa-enable':'2FA turned on','2fa-disable':'2FA turned off',env:'Project loaded',show:'Inspected',backup:'Backed up'};
-const ACT_W=new Set(['add','update','field','note','tag','rename','import','add-member','rotate-identity','protect-key','2fa-enable']);
-const ACT_D=new Set(['remove','remove-member','unprotect-key','2fa-disable']);
+  '2fa-enable':'2FA turned on','2fa-disable':'2FA turned off',env:'Project loaded',show:'Inspected',backup:'Backed up',
+  restore:'Restored',purge:'Deleted forever',run:'Command run',remind:'Reminder changed','auto-unlock':'Automatic unlock'};
+const ACT_W=new Set(['add','update','field','note','tag','rename','import','add-member','rotate-identity','protect-key','2fa-enable','restore','remind']);
+const ACT_D=new Set(['remove','remove-member','unprotect-key','2fa-disable','purge']);
 function renderActivity(){
   const head=h('div',{class:'pane-head'},h('h1',null,'Activity'),
     h('span',{class:'sub'},'Names and actions only. Values are never written to the log.'),h('span',{class:'grow'}),
@@ -4021,6 +4773,20 @@ function renderSettings(){
     h('p',{class:'lede'},'Encrypts the key file on this Mac, so a copied file is useless without the passphrase. You unlock once per session, in the app or with envkeep unlock.'));
   const pw=h('input',{class:'field',type:'password',autocomplete:'new-password',
     placeholder:j.key_protected?'Current passphrase':'New passphrase, 8 characters or more','aria-label':'Passphrase'});
+  if(j.key_protected&&j.keychain){
+    const setAuto=async(on,passphrase)=>{
+      if(on)toast('Checking the passphrase…');
+      try{await api('/api/auto-unlock',{on,passphrase});
+        toast(on?'Envkeep now unlocks by itself':'Envkeep will ask for the passphrase again');}
+      catch(e){toast(e.message==='wrong passphrase'?'That passphrase did not open the key':e.message,'bad');}
+      await loadSettings();};
+    kp.append(opt('Unlock by itself',
+      'Keeps the passphrase in your login Keychain, so the app, the command line and your coding agents are never stopped to type it. The key file and its backup stay encrypted. Lock pauses this until you unlock again.',
+      j.auto_unlock?toggle(true,v=>{if(!v)setAuto(false);},'Unlock by itself')
+        :h('button',{class:'btn',onclick:async()=>{
+            const v=await askPass('Unlock by itself','Enter your passphrase once. It is stored in your login Keychain, which is locked whenever this Mac is.','Turn on');
+            if(v)setAuto(true,v);}},'Turn on')));
+  }
   if(j.key_protected){
     const off=async()=>{if(!pw.value){pw.focus();return;}
       try{await api('/api/unprotect-key',{passphrase:pw.value});toast('The passphrase is removed');await loadSettings();}
@@ -4056,9 +4822,10 @@ function renderSettings(){
 
   const here=h('section',null,h('h2',null,'This Mac'),
     h('div',{class:'kv',style:'margin-top:10px'},
-      [['Your public key',j.pubkey||'Locked',true],['Key file',j.identity],['Vault folder',j.vault_dir],['Access log',j.access_log],['Version',j.version]]
+      [['Your public key',j.pubkey||'Locked',true],['Key file',j.identity],['Vault folder',j.vault_dir],['Vault history',syncLine()],['Access log',j.access_log],['Version',j.version]]
         .map(([k,v,cp])=>h('div',{class:'cmd'},h('span',{class:'what'},k),h('code',{title:v},v),
           cp&&j.pubkey?h('button',{class:'icon',title:'Copy public key',html:I.copy,onclick:()=>copy(j.pubkey,'Copied your public key')}):null))),
+    (S.data&&S.data.sync&&S.data.sync.ok===false)?h('p',{class:'hint warn'},'Your last change is saved on this Mac but did not sync. Fix the problem above, then run envkeep sync.'):null,
     opt('Appearance','Follow macOS, or pick one.',
       seg([['auto','Auto'],['light','Light'],['dark','Dark']],theme,v=>{localStorage.setItem('envkeep-theme',v);applyTheme();render();})));
 
@@ -4066,6 +4833,14 @@ function renderSettings(){
   return pane;
 }
 
+function syncLine(){
+  const d=S.data||{},y=d.sync||{};
+  if(!d.git)return 'Not tracked by git';
+  if(y.ok===false)return y.error||'The last sync failed';
+  if(y.remote===false)return 'Saved on this Mac only. No git remote is set';
+  if(y.remote)return 'Pushed '+fmtWhen(y.when);
+  return 'Tracked by git';
+}
 function backupSection(j){
   const b=S.backup||{configured:false};
   const sec=h('section',null,h('h2',null,'Offsite backup',h('span',{class:'state'+(b.configured?' on':'')},b.configured?'On':'Off')),
@@ -4083,6 +4858,14 @@ function backupSection(j){
     sec.append(h('div',{class:'kv'},
       [['Bucket',b.bucket+(b.transport==='wrangler'?' (through wrangler)':'')],['Last backup',when],['Your key',keyLine]].map(([k,v])=>
         h('div',{class:'cmd'},h('span',{class:'what'},k),h('code',{title:v},v)))),
+      b.error?h('p',{class:'hint warn'},'The last backup did not finish: '+b.error):null,
+      opt('Back up after every change','Runs in the background a moment after you save, from the app or the command line.',
+        toggle(b.auto,async v=>{try{S.backup=await api('/api/backup/config',{auto:v});
+          toast(v?'Backups now run after every change':'Backups now run only when you ask');}catch(e){fail(e);}render();},'Back up after every change')),
+      opt('Snapshots to keep','Older snapshots are removed from the bucket.',
+        h('input',{class:'field num',type:'number',min:1,value:b.keep,'aria-label':'Snapshots to keep',
+          onchange:async e=>{try{S.backup=await api('/api/backup/config',{keep:Math.max(1,parseInt(e.target.value||'30',10))});
+            toast('Keeping the newest '+S.backup.keep+' snapshots');}catch(err){fail(err);}render();}})),
       h('div',{class:'inline'},btn,h('button',{class:'btn quiet',onclick:()=>{S.backupEdit=true;render();}},'Change bucket')),
       b.with_key&&b.key_protected?null:h('p',{class:'hint'},'Without your key, a restored vault cannot be opened. Keep a copy of the key somewhere safe, or set a passphrase and include it here.'),
       h('p',{class:'hint'},'Restore with envkeep backup restore --to a-new-folder.'));
@@ -4163,6 +4946,7 @@ function render(){
   writeHash();renderSidebar();
   const main=$('#main');
   if(S.view==='activity'){main.className='main';main.replaceChildren(renderActivity());return;}
+  if(S.view==='trash'){main.className='main';main.replaceChildren(renderTrash());return;}
   if(S.view==='settings'){main.className='main';main.replaceChildren(renderSettings());return;}
   if(S.sel&&!names().includes(S.sel))S.sel=null;
   main.className='main'+((S.sel||S.mode!=='view')?' has-sel':'');
@@ -4245,6 +5029,8 @@ def build_parser() -> argparse.ArgumentParser:
                '  envkeep get zone cloudflare email\n')
     s.add_argument("name", nargs="+", metavar="NAME",
                    help="secret name; case and separators (/ . _ - space) are ignored")
+    s.add_argument("--previous", type=int, metavar="N",
+                   help="print the value it had N changes ago (see `envkeep history`)")
     s.add_argument("--field", metavar="KEY",
                    help="print this extra field instead of the value "
                         "(see `envkeep show NAME`)")
@@ -4274,7 +5060,16 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("unprotect-key", help="remove passphrase protection")
     s.set_defaults(func=cmd_unprotect_key)
 
-    s = sub.add_parser("unlock", help="unlock the passphrase-protected key for this session")
+    s = sub.add_parser(
+        "unlock", help="unlock the passphrase-protected key",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="--remember keeps the passphrase in your login Keychain so envkeep\n"
+               "unlocks by itself afterwards. The key file, and any backup of it,\n"
+               "stays encrypted; the Keychain is locked whenever the Mac is.\n")
+    s.add_argument("--remember", action="store_true",
+                   help="unlock automatically from now on (no more prompts for agents)")
+    s.add_argument("--forget", action="store_true",
+                   help="stop unlocking automatically")
     s.set_defaults(func=cmd_unlock)
 
     s = sub.add_parser("config", help="view/change settings (cache, autolock, log)")
@@ -4333,10 +5128,13 @@ def build_parser() -> argparse.ArgumentParser:
                "  envkeep backup                  take a snapshot\n"
                "  envkeep backup list             snapshots in the bucket\n"
                "  envkeep backup restore --to DIR download + verify the latest\n"
-               "  envkeep backup status\n")
+               "  envkeep backup status\n"
+               "  envkeep backup auto on|off      after every change (default on)\n"
+               "  envkeep backup keep N           snapshots to keep (default 30)\n")
     s.add_argument("--with-key", action="store_true",
                    help="include your passphrase-encrypted key in this snapshot")
     s.add_argument("--no-key", action="store_true", help="leave the key out of this snapshot")
+    s.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
     s.set_defaults(func=cmd_backup)
     bsub = s.add_subparsers(dest="backup_cmd", metavar="")
     b = bsub.add_parser("setup", help="connect a bucket (secret access key on stdin)")
@@ -4358,16 +5156,56 @@ def build_parser() -> argparse.ArgumentParser:
     b.set_defaults(func=cmd_backup_restore)
     b = bsub.add_parser("status", help="show the backup settings and the last run")
     b.set_defaults(func=cmd_backup_status)
+    b = bsub.add_parser("auto", help="back up after every change: on (default) or off")
+    b.add_argument("value", choices=["on", "off"])
+    b.set_defaults(func=cmd_backup_config)
+    b = bsub.add_parser("keep", help="how many snapshots to keep (default 30)")
+    b.add_argument("count", type=int)
+    b.set_defaults(func=cmd_backup_config)
 
     s = sub.add_parser("mv", help="rename a secret or move it to another project")
     s.add_argument("old", metavar="NAME")
     s.add_argument("new", metavar="NEW_NAME")
     s.set_defaults(func=cmd_mv)
 
-    s = sub.add_parser("rm", help="remove a secret")
+    s = sub.add_parser("rm", help="remove a secret (restorable for 30 days)")
     s.add_argument("name", nargs="+", metavar="NAME",
                    help="secret name; case and separators (/ . _ - space) are ignored")
+    s.add_argument("--purge", action="store_true",
+                   help="remove it for good, with no way back")
     s.set_defaults(func=cmd_rm)
+
+    s = sub.add_parser("undelete", help="bring back a secret removed in the last 30 days")
+    s.add_argument("name", nargs="+", metavar="NAME")
+    s.set_defaults(func=cmd_undelete)
+
+    s = sub.add_parser("trash", help="list removed secrets that can still be restored")
+    s.set_defaults(func=cmd_trash)
+
+    s = sub.add_parser("history", help="when a secret changed (never prints values)")
+    s.add_argument("name", nargs="+", metavar="NAME")
+    s.set_defaults(func=cmd_history)
+
+    s = sub.add_parser("remind", help="be reminded to rotate a secret every N days")
+    s.add_argument("name")
+    s.add_argument("every", metavar="DAYS|off")
+    s.set_defaults(func=cmd_remind)
+
+    s = sub.add_parser("due", help="secrets due to be rotated")
+    s.add_argument("--within", type=int, default=14, metavar="DAYS",
+                   help="look this many days ahead (default 14)")
+    s.set_defaults(func=cmd_due)
+
+    s = sub.add_parser(
+        "run", help="run a command with a project's secrets in its environment",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="  envkeep run my-app -- npm start\n"
+               "  envkeep run my-app,shared -- ./deploy.sh\n"
+               "values go straight into the command's environment: nothing is\n"
+               "printed, written to disk, or left in the calling shell.\n")
+    s.add_argument("prefix", metavar="PROJECT", help="project (or several, comma-separated)")
+    s.add_argument("command", nargs=argparse.REMAINDER, metavar="-- COMMAND")
+    s.set_defaults(func=cmd_run)
 
     s = sub.add_parser("note", help="show/set/clear a secret's note (metadata)")
     s.add_argument("name")
@@ -4433,10 +5271,47 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def flags_first(parser: argparse.ArgumentParser, argv: list) -> list:
+    """Move a subcommand's flags in front of its words.
+
+    Older Pythons — macOS still ships 3.9 as /usr/bin/python3 — cannot parse an
+    optional word that comes after a flag, so `envkeep note NAME --create "text"`
+    failed there with "unrecognized arguments". The order makes no difference
+    to the meaning, so put it in the one order every version accepts.
+    """
+    if not argv or argv[0].startswith("-") or argv[0] == "run":
+        return argv
+    choices = next((a.choices for a in parser._actions
+                    if isinstance(a, argparse._SubParsersAction)), {})
+    sp = choices.get(argv[0])
+    if sp is None or any(isinstance(a, argparse._SubParsersAction) for a in sp._actions):
+        return argv
+    opts = {o: a for a in sp._actions for o in a.option_strings}
+    flags, words, rest, i = [], [], argv[1:], 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok == "--":
+            words += rest[i:]
+            break
+        key = tok.split("=", 1)[0]
+        if tok.startswith("-") and key in opts:
+            if opts[key].nargs not in (0, None):
+                return argv                   # a flag with a variable tail: leave it
+            flags.append(tok)
+            if opts[key].nargs is None and "=" not in tok and i + 1 < len(rest):
+                i += 1
+                flags.append(rest[i])         # the flag's own value goes with it
+        else:
+            words.append(tok)
+        i += 1
+    return [argv[0]] + flags + words
+
+
 def main():
     if len(sys.argv) > 2 and sys.argv[1] == "_age-pass":     # internal helper
         sys.exit(_age_pass_child(sys.argv[2:]))
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args(flags_first(parser, sys.argv[1:]))
     try:
         args.func(args)
     except Locked:

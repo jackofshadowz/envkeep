@@ -186,6 +186,10 @@
   .notes{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ink-2);margin:0}
   .hint{font-size:12px;color:var(--muted);margin:6px 0 0}
   .hint.warn{color:var(--warn);font-weight:600}
+  .chip.due{border-color:var(--warn);color:var(--warn);background:var(--warn-wash)}
+  .nav-item.alert{color:var(--warn)}
+  .cmd code.late{color:var(--warn)}
+  select.field{appearance:auto;max-width:260px}
 
   /* edit form */
   .form label{display:block;font-size:12.5px;font-weight:600;color:var(--ink-2);margin:16px 0 5px}
@@ -335,9 +339,16 @@
 <div id="overlay"></div>
 <div class="toast" id="toast" role="status"></div>
 
-<script>
+<script nonce="__NONCE__">
 "use strict";
 const TOKEN="__TOKEN__";
+// Keep the token out of the address bar and the browser's history. This tab's
+// session storage holds it so that a reload can find its way back in.
+try{sessionStorage.setItem('envkeep-token',TOKEN);
+  const u=new URL(location.href);
+  if(u.searchParams.has('token')){u.searchParams.delete('token');
+    history.replaceState(null,'',u.pathname+u.search+u.hash);}
+}catch(e){}
 const NATIVE=!!(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.copyText);
 const HIDE_AFTER=60;                       // seconds a revealed value stays on screen
 const $=s=>document.querySelector(s);
@@ -377,11 +388,14 @@ const I={
   bad:svg('<circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16.5v.5"/>'),
   note:svg('<path d="M5 4h14v16H5zM9 9h6M9 13h6"/>',13),
   rows:svg('<path d="M4 7h16M4 12h16M4 17h10"/>',13),
+  turn:svg('<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 4v7h-7"/>'),
 };
 
 /* ---------- state ---------- */
 const S={
-  view:'secrets',          // secrets | activity | settings
+  view:'secrets',          // secrets | trash | activity | settings
+  due:false,               // only secrets that are due to be rotated
+  histOpen:null,           // secret whose earlier values are listed
   project:null,            // null = all projects, '' = no project
   tags:new Set(),          // a secret must carry all of these
   q:'',
@@ -450,6 +464,13 @@ const names=()=>S.data?S.data.secrets:[];
 const tagsOf=n=>(S.data&&S.data.tags[n])||[];
 const metaOf=n=>(S.data&&S.data.meta&&S.data.meta[n])||{fields:[],notes:'',value:true};
 const hasValue=n=>metaOf(n).value!==false;
+const DUE_SOON=14;                         // days ahead that count as "due"
+const dueIn=n=>{const d=metaOf(n).due;if(!d)return null;
+  return Math.round((new Date(d+'T00:00:00')-new Date(new Date().toDateString()))/864e5);};
+const isDue=n=>{const d=dueIn(n);return d!=null&&d<=DUE_SOON;};
+const dueText=d=>d<0?'Overdue by '+plural(-d,'day'):d===0?'Due today':'Due in '+plural(d,'day');
+const fmtDay=t=>{try{return new Intl.DateTimeFormat(undefined,{dateStyle:'medium'}).format(new Date(t));}catch(e){return t||'';}};
+const fmtWhen=t=>{try{return new Intl.DateTimeFormat(undefined,{dateStyle:'medium',timeStyle:'short'}).format(new Date(t));}catch(e){return t||'';}};
 function grow(ta){ta.style.height='auto';ta.style.height=(ta.scrollHeight+2)+'px';}
 function projects(){const m={};for(const n of names()){const f=folderOf(n);m[f]=(m[f]||0)+1;}return m;}
 function allTags(){const m={};for(const n of names())for(const t of tagsOf(n))m[t]=(m[t]||0)+1;return m;}
@@ -457,6 +478,7 @@ function visible(){
   const q=S.q.toLowerCase();
   return names().filter(n=>
     (S.project==null||folderOf(n)===S.project)
+    &&(!S.due||isDue(n))
     &&[...S.tags].every(t=>tagsOf(n).includes(t))
     &&(!q||n.toLowerCase().includes(q)||tagsOf(n).some(t=>t.includes(q))
        ||metaOf(n).fields.some(f=>f.toLowerCase().includes(q))));
@@ -534,6 +556,17 @@ function askCode(title,body,action){
   inp.focus();return p.then(v=>v==null?null:v);
 }
 
+function askPass(title,body,action){
+  const inp=h('input',{class:'field',type:'password',autocomplete:'off',placeholder:'Passphrase','aria-label':'Passphrase'});
+  const go=()=>{if(inp.value)closeOverlay(inp.value);};
+  inp.addEventListener('keydown',e=>{if(e.key==='Enter')go();});
+  const p=overlay(h('div',{class:'dialog',role:'dialog','aria-label':title},
+    h('h2',null,title),h('p',null,body),inp,
+    h('div',{class:'dialog-actions'},h('button',{class:'btn quiet',onclick:()=>closeOverlay()},'Cancel'),
+      h('button',{class:'btn primary',onclick:go},action))));
+  inp.focus();return p.then(v=>v==null?null:v);
+}
+
 /* ---------- routing: the hash is the state worth keeping across a reload ---------- */
 function writeHash(){
   const p=new URLSearchParams();
@@ -541,20 +574,22 @@ function writeHash(){
     if(S.project!=null)p.set('p',S.project);
     if(S.tags.size)p.set('t',[...S.tags].join(','));
     if(S.sel)p.set('s',S.sel);
+    if(S.due)p.set('d','1');
   }
   const hsh='#'+S.view+(p.toString()?'?'+p:'');
   if(location.hash!==hsh)history.replaceState(null,'',location.pathname+location.search+hsh);
 }
 function readHash(){
   const m=location.hash.slice(1).split('?');
-  S.view=['secrets','activity','settings'].includes(m[0])?m[0]:'secrets';
+  S.view=['secrets','trash','activity','settings'].includes(m[0])?m[0]:'secrets';
   const p=new URLSearchParams(m[1]||'');
   S.project=p.has('p')?p.get('p'):null;
   S.tags=new Set((p.get('t')||'').split(',').filter(Boolean));
   S.sel=p.get('s')||null;
+  S.due=p.has('d');
 }
 window.addEventListener('hashchange',()=>{readHash();S.mode='view';render();});
-function go(view,patch){S.view=view;S.mode='view';Object.assign(S,patch||{});render();}
+function go(view,patch){S.view=view;S.mode='view';S.due=false;Object.assign(S,patch||{});render();}
 
 /* ---------- sidebar ---------- */
 function navItem(icon,label,count,current,onclick){
@@ -564,8 +599,11 @@ function navItem(icon,label,count,current,onclick){
 function renderSidebar(){
   const inSecrets=S.view==='secrets';
   const nav=$('#nav');nav.replaceChildren(
-    navItem(I.all,'All secrets',names().length,inSecrets&&S.project==null&&!S.tags.size,
+    navItem(I.all,'All secrets',names().length,inSecrets&&S.project==null&&!S.tags.size&&!S.due,
       ()=>go('secrets',{project:null,tags:new Set(),sel:null})));
+  const due=names().filter(isDue).length;
+  if(due)nav.append(navItem(I.turn,'Due to rotate',due,inSecrets&&S.due,
+    ()=>go('secrets',{project:null,tags:new Set(),sel:null,due:true})));
   const pr=projects(),named=Object.keys(pr).filter(Boolean).sort();
   if(named.length||pr['']!=null){
     nav.append(h('h2',null,'Projects'));
@@ -582,7 +620,12 @@ function renderSidebar(){
       go('secrets',{tags:next,sel:null});}));
   }
   const n=S.data?S.data.members.length:0;
+  const d=S.data||{},gone=(d.trash||[]).length,alerts=[];
+  if(d.sync&&d.sync.ok===false)alerts.push('Sync needs attention');
+  if(d.backup&&d.backup.error)alerts.push('Backup needs attention');
   $('#sideFoot').replaceChildren(
+    ...alerts.map(a=>{const b=navItem(I.bad,a,null,false,()=>go('settings'));b.classList.add('alert');return b;}),
+    gone?navItem(I.trash,'Recently deleted',gone,S.view==='trash',()=>go('trash')):'',
     navItem(I.clock,'Activity',null,S.view==='activity',()=>go('activity')),
     navItem(I.gear,'Settings',null,S.view==='settings',()=>go('settings')),
     navItem(I.lock,'Lock',null,false,lock),
@@ -608,7 +651,7 @@ function paintRows(){
   const body=$('#rows'),scope=$('#scope');if(!body)return;
   const rows=visible().sort((a,b)=>a.localeCompare(b));
   // scope line: what is being shown, and the one-line way to load it in a shell
-  const bits=[h('b',null,S.project==null?'All secrets':(S.project||'No project')),plural(rows.length,'secret')];
+  const bits=[h('b',null,S.due?'Due to rotate':S.project==null?'All secrets':(S.project||'No project')),plural(rows.length,'secret')];
   scope.replaceChildren(...bits.map((b,i)=>i?h('span',null,b):b));
   for(const t of S.tags)scope.append(h('button',{class:'chip on',title:'Remove this filter',
     onclick:()=>{const n=new Set(S.tags);n.delete(t);go('secrets',{tags:n});}},'#'+t,h('span',{html:svg('<path d="M6 6l12 12M18 6 6 18"/>',10)})));
@@ -639,9 +682,10 @@ function paintRows(){
     tg.forEach(t=>meta.append(h('span',{class:'chip'+(S.tags.has(t)?' on':'')},'#'+t)));
     if(m.fields.length)meta.append(h('span',{title:m.fields.join(', '),html:I.rows}),h('span',null,plural(m.fields.length,'field')));
     if(m.notes)meta.append(h('span',{title:'Has notes',html:I.note}));
+    if(isDue(n))meta.append(h('span',{class:'chip due'},dueText(dueIn(n))));
     const row=h('div',{class:'row',role:'option',tabIndex:0,'aria-selected':S.sel===n?'true':'false','data-name':n,
       onclick:()=>select(n),onkeydown:e=>{if(e.key==='Enter'){e.preventDefault();select(n);}}},
-      h('div',{class:'txt'},h('div',{class:'key'},keyOf(n)),tg.length||m.fields.length||m.notes?meta:null),
+      h('div',{class:'txt'},h('div',{class:'key'},keyOf(n)),meta.childNodes.length?meta:null),
       hasValue(n)?h('button',{class:'icon quick',title:'Copy value',html:I.copy,
         onclick:e=>{e.stopPropagation();copyValue(n);}}):null);
     body.append(row);
@@ -702,17 +746,43 @@ function renderDetail(){
     }))));
   }
   if(m.notes)kids.push(h('div',{class:'sect'},h('h3',null,'Notes'),h('p',{class:'notes'},m.notes)));
+  kids.push(historySection(n,m,o));
 
   const cmds=hasValue(n)?[['Read it',getCmd(n)],['Export it',exportCmd(n)]]:[];
+  if(hasValue(n)&&f)cmds.push(['Run with '+f,'envkeep run '+shq(f)+' -- your-command']);
   if(hasValue(n)&&m.fields.length)cmds.push(['Read a field',getCmd(n)+' --field '+shq(m.fields[0])]);
   if(!hasValue(n))m.fields.forEach(k=>cmds.push([k,getCmd(n)+' --field '+shq(k)]));
   if(!hasValue(n)&&m.notes)cmds.push(['Its note','envkeep note '+shq(n)]);
   if(cmds.length)kids.push(h('div',{class:'sect'},h('h3',null,'For your coding agent'),
     h('div',{class:'kv'},cmds.map(([what,c])=>h('div',{class:'cmd'},h('span',{class:'what'},what),
       h('code',{title:c},c),h('button',{class:'icon',title:'Copy command',html:I.copy,onclick:()=>copy(c,'Copied the command')})))),
-    h('p',{class:'hint'},'These print the value on demand. Nothing is written to disk in plain text.')));
+    h('p',{class:'hint'},'These read the value on demand. Nothing is written to disk in plain text, and envkeep run never prints it at all.')));
 
   pane.replaceChildren(head,h('div',{class:'pane-body'},h('div',{class:'wrap'},kids)));
+}
+function historySection(n,m,o){
+  const lines=[];
+  if(m.changed)lines.push(h('div',{class:'cmd'},h('span',{class:'what'},'Last changed'),h('code',null,fmtDay(m.changed))));
+  if(m.rotate_days){const d=dueIn(n);
+    lines.push(h('div',{class:'cmd'},h('span',{class:'what'},'Rotate'),
+      h('code',{class:d!=null&&d<=0?'late':null},'Every '+m.rotate_days+' days. '+(d==null?'':d>DUE_SOON?'Next on '+fmtDay(m.due+'T00:00:00'):dueText(d)))));}
+  if(m.history){
+    const past=o&&S.histOpen===n?(o.d.history||[]):null;
+    lines.push(h('div',{class:'cmd'},h('span',{class:'what'},'Earlier values'),h('code',null,m.history+' kept'),
+      h('button',{class:'btn sm',onclick:async()=>{
+        try{if(past){S.histOpen=null;}else{await opened(n,'reveal');S.histOpen=n;}renderDetail();}catch(e){fail(e);}}},past?'Hide':'Show')));
+    if(past)for(const p of past)lines.push(h('div',{class:'cmd'},h('span',{class:'what'},'Until '+fmtDay(p.until)),
+      h('code',{title:p.shape},p.shape),
+      h('button',{class:'icon',title:'Copy this earlier value',html:I.copy,onclick:()=>copy(p.value,'Copied the earlier value',true)}),
+      h('button',{class:'btn sm',title:'Make this the value again',onclick:()=>restoreValue(n,p)},'Use again')));
+  }
+  return lines.length?h('div',{class:'sect'},h('h3',null,'History'),h('div',{class:'kv'},lines)):null;
+}
+async function restoreValue(n,p){
+  if(!await confirmBox('Use the earlier value again?',
+    'The current value of '+keyOf(n)+' moves into its history, so this can be undone the same way.','Use earlier value'))return;
+  try{await api('/api/set',{name:n,value:p.value});forget(n);S.histOpen=null;
+    toast('The earlier value is back in place');await load();}catch(e){fail(e);}
 }
 async function toggleValue(n){
   if(!hasValue(n))return;
@@ -728,19 +798,40 @@ async function toggleField(n,k){
 async function removeSecret(n){
   const more=S.data.members.length>1?' for everyone with access':'';
   if(!await confirmBox('Delete '+keyOf(n)+'?',
-    'This removes '+n+more+'. If the key was ever shared, revoke it with the provider too.','Delete secret',true))return;
-  try{await api('/api/delete',{name:n});forget(n);S.sel=null;toast('Deleted '+keyOf(n));await load();}catch(e){fail(e);}
+    'This removes '+n+more+'. It can be restored for '+(S.data.trash_days||30)+' days from Recently deleted. If the key was ever shared, revoke it with the provider too.','Delete secret',true))return;
+  try{await api('/api/delete',{name:n});forget(n);S.sel=null;
+    toast('Deleted '+keyOf(n)+'. Restore it from Recently deleted.');await load();}catch(e){fail(e);}
+}
+
+/* ---------- recently deleted ---------- */
+function renderTrash(){
+  const items=(S.data&&S.data.trash)||[],days=(S.data&&S.data.trash_days)||30;
+  const body=h('div',{class:'pane-body'});
+  if(!items.length)body.append(h('div',{class:'blank'},h('strong',null,'Nothing to restore'),
+    'A deleted secret waits here for '+days+' days.'));
+  else body.append(h('div',{class:'settings'},h('section',null,
+    h('p',{class:'lede'},'Deleted secrets stay inside the encrypted vault for '+days+' days. After that they are gone for good.'),
+    h('div',{class:'kv'},items.map(t=>h('div',{class:'cmd'},
+      h('span',{class:'what'},'Deleted '+fmtDay(t.deleted)),h('code',{title:t.name},t.name),
+      h('button',{class:'btn sm',onclick:async()=>{
+        try{const r=await api('/api/undelete',{name:t.name});toast('Restored '+keyOf(r.name));
+          await load(true);go('secrets',{project:null,tags:new Set(),sel:r.name});}catch(e){fail(e);}}},'Restore'),
+      h('button',{class:'icon danger',title:'Delete forever',html:I.trash,onclick:async()=>{
+        if(!await confirmBox('Delete '+keyOf(t.name)+' forever?','After this there is no way to bring '+t.name+' back.','Delete forever',true))return;
+        try{await api('/api/purge',{name:t.name});toast('Deleted '+keyOf(t.name)+' for good');await load(true);
+          if((S.data.trash||[]).length)render();else go('secrets');}catch(e){fail(e);}}})))))));
+  return h('section',{class:'pane page'},h('div',{class:'pane-head'},h('h1',null,'Recently deleted')),body);
 }
 
 /* ---------- new / edit ---------- */
 let form=null;
-function startNew(){form={name:'',folder:S.project||'',value:'',tags:'',notes:'',fields:[]};
+function startNew(){form={name:'',folder:S.project||'',value:'',tags:'',notes:'',fields:[],rotate:0};
   S.view='secrets';S.mode='new';render();$('#main').classList.add('has-sel');
   setTimeout(()=>{const e=$(form.folder?'#f_name':'#f_folder');if(e)e.focus();},30);}
 async function startEdit(n){
   try{const d=await fetchSecret(n,'edit');
     form={orig:n,name:keyOf(n),folder:folderOf(n),value:d.value,tags:(d.tags||[]).join(' '),
-      notes:d.notes||'',fields:Object.entries(d.fields||{})};
+      notes:d.notes||'',fields:Object.entries(d.fields||{}),rotate:metaOf(n).rotate_days||0};
     S.mode='edit';renderDetail();setTimeout(()=>{const e=$('#f_value');if(e)e.focus();},30);
   }catch(e){fail(e);}
 }
@@ -788,6 +879,11 @@ function editForm(){
     h('label',{for:'f_notes'},'Notes ',h('small',null,'never loaded into your shell')),
     h('textarea',{class:'area',id:'f_notes',placeholder:'Rotate quarterly. Owned by payments.',value:form.notes,
       style:'min-height:96px',oninput:e=>{form.notes=e.target.value;}}),
+    h('label',{for:'f_rotate'},'Remind me to rotate ',h('small',null,'counted from the last time the value changed')),
+    h('select',{class:'field',id:'f_rotate',onchange:e=>{form.rotate=parseInt(e.target.value,10)||0;}},
+      [[0,'Never'],[30,'Every 30 days'],[60,'Every 60 days'],[90,'Every 90 days'],[180,'Every 180 days'],[365,'Every year']]
+        .concat([0,30,60,90,180,365].includes(form.rotate)?[]:[[form.rotate,'Every '+form.rotate+' days']])
+        .map(([v,l])=>h('option',{value:String(v),selected:v===form.rotate},l))),
     h('div',{class:'form-actions'},
       h('button',{class:'btn primary',id:'f_save'},isNew?'Add secret':'Save changes'),
       h('button',{class:'btn quiet',type:'button',onclick:cancel},'Cancel'),
@@ -814,7 +910,7 @@ async function saveForm(){
     const isNew=S.mode==='new';
     if(isNew&&names().includes(full))throw new Error(full+' already exists. Open it to edit it.');
     if(!isNew&&full!==form.orig){full=(await api('/api/rename',{from:form.orig,to:full})).name;forget(form.orig);}
-    await api('/api/set',{name:full,value:form.value,notes:form.notes,fields,tags});
+    await api('/api/set',{name:full,value:form.value,notes:form.notes,fields,tags,rotate_days:form.rotate||0});
     forget(full);S.mode='view';S.sel=full;form=null;
     if(S.project!=null&&folderOf(full)!==S.project)S.project=folderOf(full);
     toast(isNew?'Added '+keyOf(full):'Saved '+keyOf(full));
@@ -827,9 +923,10 @@ const ACT={get:'Read',reveal:'Revealed',add:'Added',update:'Changed',remove:'Del
   note:'Note changed',tag:'Tags changed',rename:'Renamed',import:'Imported',lock:'Locked',unlock:'Unlocked',
   autolock:'Auto-locked',sync:'Synced','add-member':'Member added','remove-member':'Member removed',
   'rotate-identity':'Key rotated','protect-key':'Passphrase set','unprotect-key':'Passphrase removed',
-  '2fa-enable':'2FA turned on','2fa-disable':'2FA turned off',env:'Project loaded',show:'Inspected',backup:'Backed up'};
-const ACT_W=new Set(['add','update','field','note','tag','rename','import','add-member','rotate-identity','protect-key','2fa-enable']);
-const ACT_D=new Set(['remove','remove-member','unprotect-key','2fa-disable']);
+  '2fa-enable':'2FA turned on','2fa-disable':'2FA turned off',env:'Project loaded',show:'Inspected',backup:'Backed up',
+  restore:'Restored',purge:'Deleted forever',run:'Command run',remind:'Reminder changed','auto-unlock':'Automatic unlock'};
+const ACT_W=new Set(['add','update','field','note','tag','rename','import','add-member','rotate-identity','protect-key','2fa-enable','restore','remind']);
+const ACT_D=new Set(['remove','remove-member','unprotect-key','2fa-disable','purge']);
 function renderActivity(){
   const head=h('div',{class:'pane-head'},h('h1',null,'Activity'),
     h('span',{class:'sub'},'Names and actions only. Values are never written to the log.'),h('span',{class:'grow'}),
@@ -946,6 +1043,20 @@ function renderSettings(){
     h('p',{class:'lede'},'Encrypts the key file on this Mac, so a copied file is useless without the passphrase. You unlock once per session, in the app or with envkeep unlock.'));
   const pw=h('input',{class:'field',type:'password',autocomplete:'new-password',
     placeholder:j.key_protected?'Current passphrase':'New passphrase, 8 characters or more','aria-label':'Passphrase'});
+  if(j.key_protected&&j.keychain){
+    const setAuto=async(on,passphrase)=>{
+      if(on)toast('Checking the passphrase…');
+      try{await api('/api/auto-unlock',{on,passphrase});
+        toast(on?'Envkeep now unlocks by itself':'Envkeep will ask for the passphrase again');}
+      catch(e){toast(e.message==='wrong passphrase'?'That passphrase did not open the key':e.message,'bad');}
+      await loadSettings();};
+    kp.append(opt('Unlock by itself',
+      'Keeps the passphrase in your login Keychain, so the app, the command line and your coding agents are never stopped to type it. The key file and its backup stay encrypted. Lock pauses this until you unlock again.',
+      j.auto_unlock?toggle(true,v=>{if(!v)setAuto(false);},'Unlock by itself')
+        :h('button',{class:'btn',onclick:async()=>{
+            const v=await askPass('Unlock by itself','Enter your passphrase once. It is stored in your login Keychain, which is locked whenever this Mac is.','Turn on');
+            if(v)setAuto(true,v);}},'Turn on')));
+  }
   if(j.key_protected){
     const off=async()=>{if(!pw.value){pw.focus();return;}
       try{await api('/api/unprotect-key',{passphrase:pw.value});toast('The passphrase is removed');await loadSettings();}
@@ -981,9 +1092,10 @@ function renderSettings(){
 
   const here=h('section',null,h('h2',null,'This Mac'),
     h('div',{class:'kv',style:'margin-top:10px'},
-      [['Your public key',j.pubkey||'Locked',true],['Key file',j.identity],['Vault folder',j.vault_dir],['Access log',j.access_log],['Version',j.version]]
+      [['Your public key',j.pubkey||'Locked',true],['Key file',j.identity],['Vault folder',j.vault_dir],['Vault history',syncLine()],['Access log',j.access_log],['Version',j.version]]
         .map(([k,v,cp])=>h('div',{class:'cmd'},h('span',{class:'what'},k),h('code',{title:v},v),
           cp&&j.pubkey?h('button',{class:'icon',title:'Copy public key',html:I.copy,onclick:()=>copy(j.pubkey,'Copied your public key')}):null))),
+    (S.data&&S.data.sync&&S.data.sync.ok===false)?h('p',{class:'hint warn'},'Your last change is saved on this Mac but did not sync. Fix the problem above, then run envkeep sync.'):null,
     opt('Appearance','Follow macOS, or pick one.',
       seg([['auto','Auto'],['light','Light'],['dark','Dark']],theme,v=>{localStorage.setItem('envkeep-theme',v);applyTheme();render();})));
 
@@ -991,6 +1103,14 @@ function renderSettings(){
   return pane;
 }
 
+function syncLine(){
+  const d=S.data||{},y=d.sync||{};
+  if(!d.git)return 'Not tracked by git';
+  if(y.ok===false)return y.error||'The last sync failed';
+  if(y.remote===false)return 'Saved on this Mac only. No git remote is set';
+  if(y.remote)return 'Pushed '+fmtWhen(y.when);
+  return 'Tracked by git';
+}
 function backupSection(j){
   const b=S.backup||{configured:false};
   const sec=h('section',null,h('h2',null,'Offsite backup',h('span',{class:'state'+(b.configured?' on':'')},b.configured?'On':'Off')),
@@ -1008,6 +1128,14 @@ function backupSection(j){
     sec.append(h('div',{class:'kv'},
       [['Bucket',b.bucket+(b.transport==='wrangler'?' (through wrangler)':'')],['Last backup',when],['Your key',keyLine]].map(([k,v])=>
         h('div',{class:'cmd'},h('span',{class:'what'},k),h('code',{title:v},v)))),
+      b.error?h('p',{class:'hint warn'},'The last backup did not finish: '+b.error):null,
+      opt('Back up after every change','Runs in the background a moment after you save, from the app or the command line.',
+        toggle(b.auto,async v=>{try{S.backup=await api('/api/backup/config',{auto:v});
+          toast(v?'Backups now run after every change':'Backups now run only when you ask');}catch(e){fail(e);}render();},'Back up after every change')),
+      opt('Snapshots to keep','Older snapshots are removed from the bucket.',
+        h('input',{class:'field num',type:'number',min:1,value:b.keep,'aria-label':'Snapshots to keep',
+          onchange:async e=>{try{S.backup=await api('/api/backup/config',{keep:Math.max(1,parseInt(e.target.value||'30',10))});
+            toast('Keeping the newest '+S.backup.keep+' snapshots');}catch(err){fail(err);}render();}})),
       h('div',{class:'inline'},btn,h('button',{class:'btn quiet',onclick:()=>{S.backupEdit=true;render();}},'Change bucket')),
       b.with_key&&b.key_protected?null:h('p',{class:'hint'},'Without your key, a restored vault cannot be opened. Keep a copy of the key somewhere safe, or set a passphrase and include it here.'),
       h('p',{class:'hint'},'Restore with envkeep backup restore --to a-new-folder.'));
@@ -1088,6 +1216,7 @@ function render(){
   writeHash();renderSidebar();
   const main=$('#main');
   if(S.view==='activity'){main.className='main';main.replaceChildren(renderActivity());return;}
+  if(S.view==='trash'){main.className='main';main.replaceChildren(renderTrash());return;}
   if(S.view==='settings'){main.className='main';main.replaceChildren(renderSettings());return;}
   if(S.sel&&!names().includes(S.sel))S.sel=null;
   main.className='main'+((S.sel||S.mode!=='view')?' has-sel':'');

@@ -8,6 +8,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import os
 import shutil
 import struct
@@ -45,6 +46,7 @@ class Machine:
             XDG_CONFIG_HOME=str(self.cfg_home),
             ENVKEEP_KEYCHAIN_SERVICE=service,
             ENVKEEP_NO_TTY="1",
+            ENVKEEP_NO_AUTO_BACKUP="1",      # tests that want it switch it back on
             GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull,
             GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
             GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid",
@@ -153,6 +155,10 @@ class Case(unittest.TestCase):
     def _cleanup(self):
         for m in self.machines:
             m.close()
+        if shutil.which("security"):      # nothing of ours stays in the Keychain
+            for suffix, account in (("-totp", "secret"), ("-unlock", "passphrase")):
+                subprocess.run(["security", "delete-generic-password", "-s",
+                                self.service + suffix, "-a", account], capture_output=True)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def machine(self, name="a") -> Machine:
@@ -322,6 +328,9 @@ class FakeBucket:
                 if self.command == "PUT":
                     bucket.objects[key] = body
                     return self.reply(200)
+                if self.command == "DELETE":
+                    bucket.objects.pop(key, None)
+                    return self.reply(204)
                 if key:
                     if key not in bucket.objects:
                         return self.reply(404, b"<Error><Code>NoSuchKey</Code></Error>")
@@ -336,15 +345,17 @@ class FakeBucket:
                 ) + "</ListBucketResult>"
                 self.reply(200, xml.encode())
 
-            do_GET = do_PUT = handle_any
+            do_GET = do_PUT = do_DELETE = handle_any
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.endpoint = f"http://127.0.0.1:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def stop(self):
-        self.server.shutdown()
-        self.server.server_close()
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
 
 
 def load_envkeep_module():
@@ -762,6 +773,8 @@ class KeychainCache(Case):
 
     def setUp(self):
         super().setUp()
+        if not shutil.which("security"):
+            self.skipTest("no macOS Keychain here")
         self.m = self.machine().init()
         probe = subprocess.run(
             ["security", "add-generic-password", "-U", "-s", self.service, "-a", "probe",
@@ -808,6 +821,344 @@ class KeychainCache(Case):
         other.vault = self.m.vault
         other.set("app/KEY", "new")
         self.assertEqual(self.m.get("app/KEY"), "new")
+
+
+class RotateSafely(Case):
+    def test_a_failed_rotation_leaves_the_old_key_working(self):
+        m = self.machine().init()
+        m.set("app/K", "v")
+        before = m.ok("pubkey").strip()
+        recipients = (m.vault / "recipients.txt").read_text()
+        vault = (m.vault / "vault.age").read_bytes()
+        m.env["ENVKEEP_TEST_FAIL_ROTATE"] = "1"
+        r = m.run("rotate-identity")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("Nothing was changed", r.stderr)
+        del m.env["ENVKEEP_TEST_FAIL_ROTATE"]
+        self.assertEqual(m.ok("pubkey").strip(), before)
+        self.assertEqual((m.vault / "recipients.txt").read_text(), recipients)
+        self.assertEqual((m.vault / "vault.age").read_bytes(), vault)
+        self.assertEqual(m.get("app/K"), "v")
+        m.set("app/AFTER", "still writable")
+        self.assertEqual(m.get("app/AFTER"), "still writable")
+
+    def test_a_passphrase_protected_key_survives_a_failed_rotation(self):
+        m = self.machine().init()
+        m.set("app/K", "v")
+        g = m.gui()
+        g.ok("/api/protect-key", {"passphrase": PASSPHRASE})
+        # no terminal to ask for the new passphrase: must stop before any change
+        recipients = (m.vault / "recipients.txt").read_text()
+        enc = (m.cfg_dir / "identity.enc").read_bytes()
+        r = m.run("rotate-identity")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual((m.vault / "recipients.txt").read_text(), recipients)
+        self.assertEqual((m.cfg_dir / "identity.enc").read_bytes(), enc)
+        self.assertEqual(m.get("app/K"), "v")
+
+
+class RunCommand(Case):
+    def setUp(self):
+        super().setUp()
+        self.m = self.machine().init()
+        self.m.set("app/API_KEY", "s3cret-value")
+        self.m.set("app/db/URL", "postgres://x")
+        self.m.set("other/TOKEN", "not-for-app")
+
+    def py(self, code):
+        return [sys.executable, "-c", code]
+
+    def test_the_command_sees_the_secrets_and_nothing_is_printed(self):
+        out = self.m.ok("run", "app", "--", *self.py(
+            "import os;print(os.environ['API_KEY']==\"s3cret-value\","
+            "os.environ['db_URL'],'TOKEN' in os.environ)"))
+        self.assertEqual(out.split(), ["True", "postgres://x", "False"])
+        r = self.m.run("run", "app", "--", *self.py("pass"))
+        self.assertEqual(r.returncode, 0)
+        self.assertNotIn("s3cret-value", r.stdout + r.stderr)
+
+    def test_the_exit_code_and_arguments_pass_through(self):
+        r = self.m.run("run", "app", "--", *self.py("import sys;print(sys.argv[1:]);sys.exit(7)"),
+                       "--flag", "a b")
+        self.assertEqual(r.returncode, 7)
+        self.assertIn("['--flag', 'a b']", r.stdout)
+
+    def test_several_projects_and_a_missing_one(self):
+        out = self.m.ok("run", "app,other", "--", *self.py("import os;print(os.environ['TOKEN'])"))
+        self.assertEqual(out.strip(), "not-for-app")
+        r = self.m.run("run", "nope", "--", *self.py("pass"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("no secrets under", r.stderr)
+        self.assertNotEqual(self.m.run("run", "app").returncode, 0)
+
+    def test_it_is_logged_without_values(self):
+        self.m.ok("run", "app", "--", *self.py("pass"))
+        log = (self.m.cfg_dir / "access.log").read_text()
+        self.assertIn("\trun\tapp (2)", log)
+        self.assertNotIn("s3cret-value", log)
+
+
+class UndoAndHistory(Case):
+    def setUp(self):
+        super().setUp()
+        self.m = self.machine().init()
+        self.m.set("app/KEY", "first-value")
+
+    def test_a_removed_secret_can_be_brought_back(self):
+        self.m.ok("field", "app/KEY", "USER=me")
+        self.m.ok("rm", "app/KEY")
+        self.assertNotEqual(self.m.run("get", "app/KEY").returncode, 0)
+        self.assertNotIn("app/KEY", self.m.ok("list"))
+        self.assertIn("app/KEY", self.m.ok("trash"))
+        self.m.ok("undelete", "app key")
+        self.assertEqual(self.m.get("app/KEY"), "first-value")
+        self.assertEqual(self.m.ok("get", "app/KEY", "--field", "USER").strip(), "me")
+        self.assertNotIn("app/KEY", self.m.ok("trash"))
+
+    def test_purge_is_final(self):
+        self.m.ok("rm", "app/KEY", "--purge")
+        self.assertNotEqual(self.m.run("undelete", "app/KEY").returncode, 0)
+        self.m.set("app/TWO", "x")
+        self.m.ok("rm", "app/TWO")
+        self.m.ok("rm", "app/TWO", "--purge")          # purge something already removed
+        self.assertNotEqual(self.m.run("undelete", "app/TWO").returncode, 0)
+
+    def test_restore_refuses_to_overwrite_a_new_secret_of_the_same_name(self):
+        self.m.ok("rm", "app/KEY")
+        self.m.set("app/KEY", "replacement")
+        r = self.m.run("undelete", "app/KEY")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.m.get("app/KEY"), "replacement")
+
+    def test_earlier_values_are_kept_and_history_never_prints_them(self):
+        self.m.set("app/KEY", "second-value")
+        self.m.set("app/KEY", "third-value")
+        self.m.set("app/KEY", "third-value")           # no change: no new entry
+        out = self.m.ok("history", "app/KEY")
+        for v in ("first-value", "second-value", "third-value"):
+            self.assertNotIn(v, out)
+        self.assertEqual(out.count("until"), 2)
+        self.assertEqual(self.m.ok("get", "app/KEY", "--previous", "1").strip(), "second-value")
+        self.assertEqual(self.m.ok("get", "app/KEY", "--previous", "2").strip(), "first-value")
+        self.assertNotEqual(self.m.run("get", "app/KEY", "--previous", "3").returncode, 0)
+        self.assertEqual(self.m.get("app/KEY"), "third-value")
+
+    def test_history_is_capped(self):
+        for i in range(8):
+            self.m.set("app/KEY", f"value-{i}")
+        self.assertEqual(self.m.ok("history", "app/KEY").count("until"), 5)
+
+    def test_rotation_reminders(self):
+        self.assertIn("nothing is due", self.m.run("due").stderr)
+        self.m.ok("remind", "app/KEY", "7")
+        self.assertIn("app/KEY", self.m.ok("due"))
+        self.assertIn("nothing is due", self.m.run("due", "--within", "3").stderr)
+        self.m.ok("remind", "app/KEY", "off")
+        self.assertIn("nothing is due", self.m.run("due").stderr)
+        self.assertNotEqual(self.m.run("remind", "app/KEY", "soon").returncode, 0)
+        self.assertEqual(self.m.get("app/KEY"), "first-value")
+
+    def test_the_app_can_delete_restore_and_show_history(self):
+        self.m.set("app/KEY", "second-value")
+        g = self.m.gui()
+        meta = g.ok("/api/list")["meta"]["app/KEY"]
+        self.assertEqual(meta["history"], 1)
+        self.assertTrue(meta["changed"])
+        self.assertNotIn("first-value", json.dumps(g.ok("/api/list")))
+        past = g.ok("/api/reveal?name=app%2FKEY")["history"]
+        self.assertEqual([h["value"] for h in past], ["first-value"])
+
+        g.ok("/api/set", {"name": "app/KEY", "rotate_days": 30})
+        meta = g.ok("/api/list")["meta"]["app/KEY"]
+        self.assertEqual(meta["rotate_days"], 30)
+        self.assertRegex(meta["due"], r"^\d{4}-\d\d-\d\d$")
+        self.assertEqual(self.m.get("app/KEY"), "second-value")
+
+        g.ok("/api/delete", {"name": "app/KEY"})
+        listing = g.ok("/api/list")
+        self.assertEqual(listing["secrets"], [])
+        self.assertEqual([t["name"] for t in listing["trash"]], ["app/KEY"])
+        self.assertEqual(g.call("/api/delete", {"name": "app/KEY"})[0], 400)
+        self.assertEqual(g.ok("/api/undelete", {"name": "app/KEY"})["name"], "app/KEY")
+        self.assertEqual(self.m.get("app/KEY"), "second-value")
+        g.ok("/api/delete", {"name": "app/KEY"})
+        g.ok("/api/purge", {"name": "app/KEY"})
+        self.assertEqual(g.ok("/api/list")["trash"], [])
+        self.assertEqual(g.call("/api/undelete", {"name": "app/KEY"})[0], 400)
+
+
+class PageHardening(Case):
+    def setUp(self):
+        super().setUp()
+        self.m = self.machine().init()
+        self.g = self.m.gui()
+
+    def fetch(self, path):
+        try:
+            with urllib.request.urlopen(self.g.base + path, timeout=30) as r:
+                return r.status, r.headers, r.read().decode()
+        except urllib.error.HTTPError as e:
+            out = e.code, e.headers, e.read().decode()
+            e.close()
+            return out
+
+    def test_only_the_pages_own_script_may_run(self):
+        status, headers, page = self.fetch("/?token=" + self.g.token)
+        self.assertEqual(status, 200)
+        csp = headers["Content-Security-Policy"]
+        nonce = re.search(r"script-src 'nonce-([^']+)'", csp).group(1)
+        self.assertIn(f'<script nonce="{nonce}">', page)
+        self.assertNotIn("__NONCE__", page)
+        self.assertIn("default-src 'none'", csp)
+        self.assertIn("connect-src 'self'", csp)
+        self.assertNotIn("unsafe-inline'; script", csp)
+        self.assertNotIn("unsafe-eval", csp)
+        # nothing in the page relies on inline handlers, which the policy blocks
+        self.assertIsNone(re.search(r"<[^>]+\son[a-z]+=", page))
+        other = self.fetch("/?token=" + self.g.token)[1]["Content-Security-Policy"]
+        self.assertNotIn(nonce, other)
+
+    def test_without_the_token_the_page_gives_nothing_away(self):
+        status, headers, page = self.fetch("/")
+        self.assertEqual(status, 403)
+        self.assertNotIn(self.g.token, page)
+        self.assertIn("Content-Security-Policy", headers)
+
+    def test_settings_changed_from_the_cli_are_not_overwritten_by_the_app(self):
+        self.m.ok("config", "autolock", "42")
+        self.g.ok("/api/config", {"key": "log", "value": True})
+        self.assertEqual(self.m.config()["autolock"], 42)
+
+    def test_the_access_log_rolls_over(self):
+        mod = load_envkeep_module()
+        log = self.m.cfg_dir / "access.log"
+        log.write_text("x" * (mod.LOG_MAX_BYTES + 10))
+        self.m.ok("list")
+        self.m.set("app/K", "v")
+        self.assertLess(log.stat().st_size, 10_000)
+        self.assertTrue((self.m.cfg_dir / "access.log.1").exists())
+
+
+class AutomaticUnlock(Case):
+    """The passphrase in the Keychain: agents keep working, Lock still locks."""
+
+    def setUp(self):
+        super().setUp()
+        if not shutil.which("security"):
+            self.skipTest("no macOS Keychain here")
+        self.m = self.machine().init()
+        self.m.set("app/KEY", "s3cret")
+        self.g = self.m.gui()
+        self.g.ok("/api/protect-key", {"passphrase": PASSPHRASE})
+        self.addCleanup(lambda: subprocess.run(
+            ["security", "delete-generic-password", "-s", self.service + "-unlock",
+             "-a", "passphrase"], capture_output=True))
+
+    def expire(self):
+        (self.m.cfg_dir / ".session-identity").unlink(missing_ok=True)
+        (self.m.cfg_dir / ".session-exp").unlink(missing_ok=True)
+
+    def test_an_expired_session_reopens_without_anyone_typing(self):
+        self.assertEqual(self.g.call("/api/auto-unlock", {"on": True, "passphrase": "wrong one!"})[0], 400)
+        self.assertNotIn("auto_unlock", self.m.config())
+        self.g.ok("/api/auto-unlock", {"on": True, "passphrase": PASSPHRASE})
+        self.assertNotIn(PASSPHRASE, (self.m.cfg_dir / "config.json").read_text())
+        self.expire()
+        self.assertEqual(self.m.get("app/KEY"), "s3cret")         # no terminal, no prompt
+        self.expire()
+        self.assertFalse(self.g.ok("/api/status")["key_locked"])
+        self.assertIn("automatic", (self.m.cfg_dir / "access.log").read_text())
+
+    def test_lock_holds_until_a_person_unlocks(self):
+        self.g.ok("/api/auto-unlock", {"on": True, "passphrase": PASSPHRASE})
+        self.m.ok("lock")
+        self.assertNotEqual(self.m.run("get", "app/KEY").returncode, 0)
+        self.assertTrue(self.g.ok("/api/status")["key_locked"])
+        self.assertIn("passphrase-locked", self.m.run("ping").stdout + self.m.run("ping").stderr)
+        self.g.ok("/api/unlock-key", {"passphrase": PASSPHRASE})
+        self.expire()
+        self.assertEqual(self.m.get("app/KEY"), "s3cret")
+
+    def test_turning_it_off_forgets_the_passphrase(self):
+        self.g.ok("/api/auto-unlock", {"on": True, "passphrase": PASSPHRASE})
+        self.g.ok("/api/auto-unlock", {"on": False})
+        found = subprocess.run(["security", "find-generic-password", "-s",
+                                self.service + "-unlock", "-a", "passphrase"],
+                               capture_output=True)
+        self.assertNotEqual(found.returncode, 0)
+        self.expire()
+        self.assertNotEqual(self.m.run("get", "app/KEY").returncode, 0)
+
+
+class BackupByItself(Backup):
+    def wait_for(self, check, seconds=30):
+        end = time.time() + seconds
+        while time.time() < end:
+            if check():
+                return True
+            time.sleep(0.3)
+        return False
+
+    def snapshots(self):
+        return {k.split("/")[1] for k in self.bucket.objects if k.endswith("manifest.json")}
+
+    def test_a_change_is_backed_up_in_the_background(self):
+        self.assertEqual(self.setup_backup().returncode, 0)
+        del self.m.env["ENVKEEP_NO_AUTO_BACKUP"]
+        self.m.set("app/NEW", "x")
+        self.assertTrue(self.wait_for(lambda: len(self.snapshots()) >= 1))
+        state = self.m.cfg_dir / ".backup-state"
+        self.assertTrue(self.wait_for(state.exists))
+        self.assertTrue(json.loads(state.read_text())["ok"])
+        self.assertNotIn(b"AGE-SECRET-KEY", b"".join(self.bucket.objects.values()))
+
+    def test_it_can_be_switched_off(self):
+        self.assertEqual(self.setup_backup().returncode, 0)
+        del self.m.env["ENVKEEP_NO_AUTO_BACKUP"]
+        self.m.ok("backup", "auto", "off")
+        self.m.set("app/NEW", "x")
+        time.sleep(3)
+        self.assertEqual(self.snapshots(), set())
+
+    def test_a_failed_background_backup_is_reported(self):
+        self.assertEqual(self.setup_backup().returncode, 0)
+        del self.m.env["ENVKEEP_NO_AUTO_BACKUP"]
+        self.bucket.stop()
+        self.m.set("app/NEW", "x")
+        state = self.m.cfg_dir / ".backup-state"
+        self.assertTrue(self.wait_for(state.exists))
+        self.assertFalse(json.loads(state.read_text())["ok"])
+        g = self.m.gui()
+        self.assertTrue(g.ok("/api/list")["backup"]["error"])
+        self.assertEqual(self.m.get("app/NEW"), "x")             # the write itself stood
+
+    def test_old_snapshots_are_pruned(self):
+        self.assertEqual(self.setup_backup().returncode, 0)
+        self.m.ok("backup", "keep", "2")
+        for _ in range(3):
+            self.m.ok("backup")
+            time.sleep(1.1)                    # snapshot ids are per second
+        self.assertEqual(len(self.snapshots()), 2)
+        self.assertEqual(len(self.m.ok("backup", "list").split()), 2)
+        self.assertEqual(len(self.bucket.objects), 6)
+
+
+class SyncState(TeamSync):
+    def test_the_outcome_of_a_sync_is_recorded_for_the_app(self):
+        self.a.set("app/SECOND", "2")
+        state = json.loads((self.a.cfg_dir / ".sync-state").read_text())
+        self.assertEqual((state["ok"], state["remote"]), (True, True))
+        # a push that is refused must not be silent
+        hook = self.tmp / "remote.git" / "hooks" / "pre-receive"
+        hook.write_text("#!/bin/sh\necho refused >&2\nexit 1\n")
+        hook.chmod(0o755)
+        self.a.set("app/THIRD", "3")
+        state = json.loads((self.a.cfg_dir / ".sync-state").read_text())
+        self.assertFalse(state["ok"])
+        self.assertIn("push failed", state["error"])
+        g = self.a.gui()
+        self.assertFalse(g.ok("/api/list")["sync"]["ok"])
+        self.assertEqual(self.a.get("app/THIRD"), "3")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,46 @@
+# Changelog
+
+## 1.2.0
+
+Agents first: nothing in the read path waits for a person.
+
+- `envkeep run PROJECT -- COMMAND` runs a command with a project's secrets in its
+  environment. Nothing is printed or written to disk.
+- `envkeep unlock --remember` (Settings → Unlock by itself) keeps the passphrase in the
+  login Keychain, so a passphrase-protected key no longer stops non-interactive callers.
+  Lock pauses it until someone unlocks with the passphrase.
+- Deleted secrets can be restored for 30 days (`envkeep undelete`, Recently deleted in
+  the app). `rm --purge` skips that.
+- The last five values of each secret are kept (`envkeep history`, `get --previous N`).
+- Rotation reminders: `envkeep remind NAME DAYS`, `envkeep due`, and a "Due to rotate"
+  list in the app.
+- Offsite backup runs after every change and keeps the newest 30 snapshots.
+- The app shows when a git push or a backup failed, and whether the vault history has
+  a remote at all.
+
+Fixes
+
+- `rotate-identity` could leave a vault nobody could write to if a step failed after
+  the recipients file had been rewritten. It now changes nothing until the re-encrypted
+  vault has been written, and restores the old key and recipients on any failure.
+- A flag before an optional word (`envkeep note NAME --create "text"`) failed on
+  Python older than 3.12, which includes the Python macOS ships.
+- Settings changed from the CLI while the app was open could be overwritten by the
+  app's next save.
+- Two processes unlocking at the same moment shared a temporary file.
+
+Hardening
+
+- The app's page carries a Content-Security-Policy with a per-load nonce, and the
+  session token is removed from the address bar after load.
+- The 2FA secret is stored in the Keychain instead of `config.json`.
+- The access log is rolled over at 5 MB.
+
+## 1.1.0
+
+- Rebuilt app: three panes, light and dark, command palette, keyboard navigation.
+- The key is passphrase-encrypted with `age -p` instead of openssl AES-CBC; older key
+  files still unlock and are upgraded.
+- Secrets of any shape: multi-line values, entries that are only fields or only a note.
+- Encrypted offsite backup to Cloudflare R2, with an access key or through wrangler.
+- A test suite and a build step for the embedded page.

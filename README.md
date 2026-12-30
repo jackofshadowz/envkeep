@@ -40,7 +40,7 @@ So you can just tell your coding agent:
 |---|---|
 | 🔐 **Encrypted at rest** | An [age](https://github.com/FiloSottile/age)-encrypted `vault.age` — only ciphertext ever hits disk or git. |
 | 🖥️ **Native macOS app** | A real Swift / WKWebView window (not a browser tab) with its own Dock icon and menus. List on the left, the selected secret on the right, light and dark. |
-| ⌨️ **CLI for agents** | `envkeep get NAME` prints one value; `envkeep env project` loads a whole project. |
+| ⌨️ **CLI for agents** | `envkeep get NAME` prints one value; `envkeep run project -- cmd` hands a whole project to one command without printing anything. No prompts, even with a passphrase on the key. |
 | 🗂️ **Projects & folders** | Organise secrets as `project/KEY`; the GUI groups them, the CLI dumps them. |
 | 🧩 **Any shape of secret** | A value can be one line or fifty (PEM keys, JSON). An entry can also be just fields (a login) or just a note (a runbook), with no single value at all. |
 | 🏷️ **Tags** | Label secrets (`prod`, `db`, …) across projects; filter by tag in the app or `envkeep list --tag prod`. |
@@ -48,7 +48,9 @@ So you can just tell your coding agent:
 | ⛔ **Decrypt-on-demand** | No plaintext cache by default; optional Keychain cache + one-click **Lock**. |
 | 📥 **Import** | `envkeep import ./my-app` scans `.env` files and pulls them in (dry-run first). |
 | 📜 **Audit log** | Every read/write is logged — names only, never values. Browse it in the app under Activity. |
-| ☁️ **Offsite backup** | `envkeep backup` copies the encrypted vault to a Cloudflare R2 bucket you own. Only ciphertext is uploaded. |
+| ☁️ **Offsite backup** | Copies the encrypted vault to a Cloudflare R2 bucket you own after every change. Only ciphertext is uploaded. |
+| ↩️ **Undo** | A deleted secret can be restored for 30 days, and the last five values of each secret are kept. |
+| 🔁 **Rotation reminders** | `envkeep remind NAME 90` marks a secret as due every 90 days; `envkeep due` and the app list what is due. |
 | 👥 **Team-ready** | Share the encrypted vault via a private git repo; add members by public key. |
 | 🪶 **Zero dependencies** | Pure Python 3 stdlib + `age`. No pip, no server, no database. |
 
@@ -121,7 +123,7 @@ printf '%s' "$VALUE" | envkeep set my-app/OPENAI_API_KEY
 ```
 
 * **Source of truth** — `vault.age`, encrypted to every teammate's age public key (`recipients.txt`). The git host only ever sees ciphertext.
-* **Your private key** lives at `~/.config/envkeep/identity.txt` (`chmod 600`), never committed.
+* **Your private key** lives at `~/.config/envkeep/identity.txt` (`chmod 600`), never committed. (An install that began as `env-secrets` keeps using `~/.config/env-secrets/`; `envkeep config` prints the real paths.)
 * **Reads decrypt on demand.** Enable a Keychain cache for speed (`envkeep config cache keychain`); `envkeep lock` purges it.
 
 ## 🛠️ CLI reference
@@ -143,7 +145,20 @@ envkeep folders                          # list projects
 envkeep env  my-app [--dotenv]           # export lines (or .env format)
 envkeep import ./path [--apply]          # scan .env files (dry-run by default)
 envkeep mv   my-app/STRIPE_KEY billing/STRIPE_KEY   # rename / move to another project
-envkeep rm   my-app/STRIPE_KEY
+envkeep rm   my-app/STRIPE_KEY           # restorable for 30 days (--purge: for good)
+envkeep trash                            # what can still be restored
+envkeep undelete my-app/STRIPE_KEY
+
+# run a command with a project's secrets in its environment — the agent-friendly way:
+# nothing is printed, written to disk, or left in the calling shell
+envkeep run  my-app -- npm start
+envkeep run  my-app,shared -- ./deploy.sh
+
+# history and rotation
+envkeep history my-app/STRIPE_KEY        # when it changed (shapes only, never values)
+envkeep get  my-app/STRIPE_KEY --previous 1   # the value before the last change
+envkeep remind my-app/STRIPE_KEY 90      # due 90 days after each change (or: off)
+envkeep due [--within 30]                # what is due to be rotated
 
 # metadata (stored with the secret, never injected by `env`)
 envkeep note  my-app/STRIPE_KEY [text]   # show / set / --clear a note
@@ -160,11 +175,13 @@ envkeep pubkey | members | add-member alice age1…
 envkeep remove-member alice              # revoke a member + re-encrypt
 envkeep rotate-identity                  # new vault key + re-encrypt (key rotation)
 envkeep gui                              # the same UI in your browser
-envkeep backup [setup|list|restore|status]   # encrypted offsite backup (see below)
+envkeep backup [setup|list|restore|status|auto on/off|keep N]   # offsite backup (see below)
 
 # security
 envkeep protect-key      # encrypt the vault key with a passphrase
 envkeep unlock           # unlock the passphrase-protected key for this session
+envkeep unlock --remember   # …and from now on unlock by itself (agents are never asked)
+envkeep unlock --forget     # stop unlocking by itself
 envkeep lock             # re-lock the key / 2FA + purge cached plaintext
 envkeep unprotect-key    # remove passphrase protection
 envkeep config           # view settings
@@ -217,12 +234,12 @@ What is uploaded, and nothing else:
 
 - An unprotected key is never uploaded. `--with-key` without a passphrase on the key is an error.
 - Both encrypted files are checked for an age header before upload; anything else stops the backup.
-- Every run is a new timestamped snapshot. Nothing is overwritten, and pruning is left to an R2 lifecycle rule.
+- Every run is a new timestamped snapshot. Nothing is overwritten. The newest 30 are kept and older ones are removed (`envkeep backup keep N`).
+- A backup runs in the background after every change to the vault, from the app or the CLI (`envkeep backup auto off` to stop that). If one fails, the app says so in the sidebar and `envkeep backup status` shows why.
 - `restore` downloads into an empty folder, checks every file against the snapshot's SHA-256, and never touches the live vault.
 - With `--wrangler`, envkeep holds no Cloudflare credential at all. With an access key, its secret is kept in the Keychain, not in `config.json`.
 - A vault backup is only as useful as your access to a key that opens it. Either include the passphrase-encrypted key, or keep the key somewhere else you trust.
 
-To back up on a schedule, run `envkeep backup` from `launchd` or `cron`.
 
 ## 🔒 Security
 
@@ -250,15 +267,20 @@ One-click presets in Settings:
 
 ### At-rest key protection
 - **Passphrase-encrypted key** (`envkeep protect-key`, or Settings → Passphrase on your key) — encrypts your age identity itself with `age -p` (scrypt, authenticated), so a wrong passphrase or a tampered file is an error, never garbage. The plaintext key file is removed, so a **stolen key file is useless**. Unlock once per session (`envkeep unlock` or the app's unlock screen). The file is standard age: `age -d ~/.config/envkeep/identity.enc` opens it without Envkeep. Key files protected by 1.0 (openssl AES-CBC) still unlock and are upgraded the first time they do. ⚠ No recovery if you forget the passphrase.
+- **Unlocking by itself** (`envkeep unlock --remember`, or Settings → Unlock by itself) — keeps the passphrase in your login Keychain so that nothing ever has to stop and ask for it: the CLI, the app and coding agents in non-interactive shells all just work. The key file, and the copy in your offsite backup, stay encrypted; the Keychain is locked whenever the Mac is. What it gives up is protection from software already running as you, which could call `envkeep get` anyway. **Lock** pauses it until a person unlocks with the passphrase.
 
 ### Other
 - **Clipboard auto-clear** — copied secret *values* are wiped from the pasteboard ~45s later (native app).
 - **Audit log** — every read/write is appended to `~/.config/envkeep/access.log` (names + actions, **never values**). Browse it in the app under **Activity**.
 - **Revealed values hide themselves** — a value shown in the app is masked again after a minute.
+- **The app's page is locked down** — a Content-Security-Policy allows only the page's own script and only requests back to the local server, and the session token is removed from the address bar once the page has loaded.
+- **Key rotation cannot lock you out** — `rotate-identity` asks its questions and re-encrypts first; if anything fails, the old key and recipients are put back untouched.
+- **Sync problems are visible** — if a git push or a backup fails after a save, the app shows it in the sidebar instead of only printing a warning.
+- The access log is rolled over at 5 MB, and the 2FA secret is kept in the Keychain rather than in `config.json`.
 
 ### Honest caveats
 - Only **ciphertext** is ever stored or pushed — a stolen repo / laptop-at-rest exposes nothing.
-- **The CLI runs as you**, so a coding agent you trust to run commands can read any secret it's pointed at. Prefer handing it the *name* (or `envkeep env`) and injecting via the environment rather than printing values into a transcript.
+- **The CLI runs as you**, so a coding agent you trust to run commands can read any secret it's pointed at. Prefer `envkeep run project -- command`, which puts the values in that one command's environment and never prints them into a transcript.
 - The Touch ID / 2FA gates protect the **app reveal path**; they don't gate the CLI (agents need it). For true at-rest protection of the key, use **passphrase encryption**.
 - Removing a member re-encrypts going forward — **rotate** anything they knew.
 - Back up your key/passphrase (e.g. a password manager); lose them and you lose access.
@@ -273,14 +295,20 @@ source and rebuild:
 $EDITOR gui/index.html            # the app's page (HTML, CSS, JS)
 python3 scripts/build.py          # embed it into ./envkeep
 python3 -m unittest discover tests   # end-to-end tests, throwaway vaults only
+node scripts/test-e2b.mjs            # the same suite in an e2b cloud sandbox
 ```
+
+`test-e2b.mjs` uploads the tracked source to a fresh [e2b](https://e2b.dev) sandbox and
+runs the suite there, so nothing heavy runs on your machine. It needs the e2b CLI signed
+in (or `E2B_API_KEY`). The sandbox is Linux, so the Keychain tests are skipped there and
+run in CI on macOS.
 
 CI fails if `envkeep` and `gui/index.html` drift apart. To run the Mac app against a
 working copy: `ENVKEEP_BIN="$PWD/envkeep" ./Envkeep.app/Contents/MacOS/Envkeep`.
 
 ## 📦 Requirements
 
-macOS · `age` + `age-keygen` (`brew install age`) · Python 3 (system Python is fine) · `openssl` (ships with macOS; used for passphrase key encryption) · Xcode CLT (`swiftc`) for the native app.
+macOS · `age` + `age-keygen` (`brew install age`) · Python 3 (system Python is fine) · Xcode CLT (`swiftc`) for the native app.
 
 ## ☕ Support
 
