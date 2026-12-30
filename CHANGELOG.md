@@ -16,6 +16,12 @@ Agents first: nothing in the read path waits for a person.
   `scan --install-hook` checks every commit.
 - `envkeep use PROJECT` writes a `.envkeep` file so `envkeep run -- COMMAND` and
   `envkeep env` need no project name in that repo. `envkeep list --json` for programs.
+- `envkeep mcp`: an MCP server whose tools list, describe, scan and run commands with
+  secrets, and never return a raw value.
+- `envkeep machine add NAME PROJECT`: a read-only key for a sandbox, CI job or another
+  computer that opens only the named projects.
+- `envkeep backup verify` proves the latest snapshot restores and opens with your key;
+  it also runs by itself about once a week.
 - Deleted secrets can be restored for 30 days (`envkeep undelete`, Recently deleted in
   the app). `rm --purge` skips that.
 - The last five values of each secret are kept (`envkeep history`, `get --previous N`).
@@ -42,6 +48,13 @@ Hardening
   session token is removed from the address bar after load.
 - The 2FA secret is stored in the Keychain instead of `config.json`.
 - The access log is rolled over at 5 MB.
+
+Internals
+
+- The script is built from sections in `src/`; `scripts/build.py` joins them.
+- Storing a value in the Keychain from a terminal no longer stops at a
+  "password data for new item:" prompt.
+- CI runs the suite on Linux and drives the app's page in a real browser.
 
 ## 1.1.0
 

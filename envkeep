@@ -394,7 +394,16 @@ def save_config(cfg: dict):
     CONFIG_FILE.chmod(0o600)
 
 
+def bundle_path() -> str:
+    """Set when envkeep is reading a machine bundle instead of a vault."""
+    return os.environ.get("ENVKEEP_BUNDLE", "").strip()
+
+
 def require_config() -> dict:
+    if bundle_path():
+        # A sandbox or CI job: no config, no key file, no vault. Just one
+        # project's secrets in a bundle, and the machine key that opens it.
+        return {"bundle": bundle_path(), "log": False, "cache": "none"}
     cfg = load_config()
     if not cfg.get("vault_dir"):
         die("not initialised. Run `envkeep init` first.")
@@ -454,6 +463,9 @@ def mutating(fn):
     """Run a command with the vault lock held for its whole duration."""
     @functools.wraps(fn)
     def wrapper(args):
+        if bundle_path():
+            die("a machine bundle is read-only. Change secrets on the machine "
+                "that holds the vault.")
         cfg = load_config()
         if not cfg.get("vault_dir"):        # not set up yet — require_config reports it
             return fn(args)
@@ -779,8 +791,45 @@ def read_members(cfg: dict) -> list[dict]:
     return out
 
 
+def decrypt_bundle(path: str) -> dict:
+    """Open a machine bundle with the key in ENVKEEP_MACHINE_KEY(_FILE)."""
+    need("age")
+    f = Path(path).expanduser()
+    if not f.is_file():
+        die(f"no bundle at {f} (ENVKEEP_BUNDLE).")
+    key = os.environ.get("ENVKEEP_MACHINE_KEY", "").strip()
+    key_file = os.environ.get("ENVKEEP_MACHINE_KEY_FILE", "").strip()
+    if not key and not key_file:
+        die("this is a machine bundle: put its key in ENVKEEP_MACHINE_KEY, or the "
+            "path to it in ENVKEEP_MACHINE_KEY_FILE.")
+    tmpdir = None
+    try:
+        if key:
+            tmpdir = tempfile.mkdtemp(prefix="envkeep-")
+            kf = Path(tmpdir) / "key"
+            fd = os.open(str(kf), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as fh:
+                fh.write(key + "\n")
+        else:
+            kf = Path(key_file).expanduser()
+        out = subprocess.run(["age", "-d", "-i", str(kf), str(f)], capture_output=True)
+    finally:
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    if out.returncode != 0:
+        die(f"the machine key does not open this bundle ({out.stderr.decode().strip()})")
+    try:
+        data = json.loads(out.stdout.decode())
+    except json.JSONDecodeError:
+        die("the bundle decrypted but is not valid JSON.")
+    data.setdefault("secrets", {})
+    return data
+
+
 def decrypt_vault(cfg: dict) -> dict:
     """Return the decrypted vault as {"secrets": {NAME: VALUE}}."""
+    if cfg.get("bundle"):
+        return decrypt_bundle(cfg["bundle"])
     vf = vault_file(cfg)
     if not vf.exists():
         return {"secrets": {}}
@@ -803,8 +852,55 @@ def decrypt_vault(cfg: dict) -> dict:
     return data
 
 
+MACHINE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,40}$")
+
+
+def machines_dir(cfg: dict) -> Path:
+    return vault_dir(cfg) / "machines"
+
+
+def write_machine_bundles(cfg: dict, data: dict):
+    """Rewrite every machine's bundle from the vault that was just saved.
+
+    A bundle holds only the projects that machine was given, encrypted to that
+    machine's key alone. It is ciphertext, so it travels the way the vault
+    does: in the vault's git repo, or copied by hand.
+    """
+    machines = data.get("machines") or {}
+    folder = machines_dir(cfg)
+    if not machines and not folder.is_dir():
+        return
+    folder.mkdir(exist_ok=True)
+    for name, m in machines.items():
+        subset = {}
+        for n, entry in data["secrets"].items():
+            if any(under_prefix(n, proj) for proj in m.get("projects", [])):
+                if isinstance(entry, dict):          # current values only
+                    entry = {k: v for k, v in entry.items() if k != "history"}
+                subset[n] = entry
+        payload = json.dumps({"machine": name, "projects": m.get("projects", []),
+                              "written": now_iso(), "secrets": subset}, indent=2)
+        tmp = folder / f".{name}.{os.getpid()}.tmp"
+        try:
+            proc = subprocess.run(["age", "-e", "-a", "-r", m["pubkey"], "-o", str(tmp)],
+                                  input=payload.encode(), capture_output=True)
+            if proc.returncode != 0:
+                info(f"warning: could not write the bundle for machine '{name}': "
+                     f"{proc.stderr.decode().strip()}")
+                continue
+            tmp.replace(folder / f"{name}.age")
+        finally:
+            tmp.unlink(missing_ok=True)
+    for f in folder.glob("*.age"):                   # machines that were removed
+        if f.stem not in machines:
+            f.unlink()
+
+
 def encrypt_vault(cfg: dict, data: dict):
     """Encrypt `data` to every recipient and write vault.age atomically."""
+    if cfg.get("bundle"):
+        die("a machine bundle is read-only. Change secrets on the machine that "
+            "holds the vault.")
     need("age")
     recips = read_recipients(cfg)
     if not recips:
@@ -835,6 +931,7 @@ def encrypt_vault(cfg: dict, data: dict):
             os.close(dirfd)
     finally:
         tmp.unlink(missing_ok=True)          # no-op once the rename succeeded
+    write_machine_bundles(cfg, data)
 
 
 def verify_vault_readable(cfg: dict, path: Path, expect: int):
@@ -1058,6 +1155,7 @@ def _git_commit_push(cfg: dict, message: str):
     if not (cfg.get("auto_git") and is_git_repo(cfg)):
         return
     git(cfg, "add", "vault.age", "recipients.txt")
+    git(cfg, "add", "-A", "machines")       # bundles, when there are any
     r = git(cfg, "commit", "-m", message)
     if r.returncode != 0 and "nothing to commit" not in (r.stdout + r.stderr):
         why = r.stderr.strip() or r.stdout.strip()
@@ -1496,6 +1594,43 @@ def backup_restore(cfg: dict, dest: Path, snapshot: str | None = None) -> dict:
             "key": bool(manifest.get("includes_key")), "created": manifest.get("created", "")}
 
 
+VERIFY_EVERY_DAYS = 7
+
+
+def backup_verify(cfg: dict, snapshot: str | None = None) -> dict:
+    """Prove a snapshot can actually be restored: download it, check every
+    checksum, and open the vault in it with the key on this Mac. The decrypted
+    copy stays in memory and is thrown away."""
+    need("age")
+    tmp = Path(tempfile.mkdtemp(prefix="envkeep-verify-"))
+    try:
+        dest = tmp / "snapshot"
+        r = backup_restore(cfg, dest, snapshot)
+        out = subprocess.run(["age", "-d", "-i", str(active_identity(cfg)),
+                              str(dest / "vault.age")], capture_output=True)
+        if out.returncode != 0:
+            raise ValueError(f"snapshot {r['id']} downloaded intact, but the key on this "
+                             f"Mac does not open it ({out.stderr.decode().strip()})")
+        try:
+            count = len(json.loads(out.stdout.decode())["secrets"])
+        except (ValueError, KeyError, TypeError):
+            raise ValueError(f"snapshot {r['id']} decrypted, but it is not a vault")
+        current = vault_file(cfg).exists() and \
+            (dest / "vault.age").read_bytes() == vault_file(cfg).read_bytes()
+        key_same = None
+        if r["key"]:
+            key_same = ENC_IDENTITY.exists() and \
+                (dest / "identity.enc").read_bytes() == ENC_IDENTITY.read_bytes()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    st = read_state(BACKUP_STATE)
+    st.update(verified=now_iso(), verified_id=r["id"])
+    write_state(BACKUP_STATE, st)
+    log_access(cfg, "backup-verify", r["id"])
+    return {"id": r["id"], "secrets": count, "current": bool(current),
+            "key": r["key"], "key_same": key_same}
+
+
 def backup_status(cfg: dict) -> dict:
     b = cfg.get("backup") or {}
     st = read_state(BACKUP_STATE)
@@ -1508,6 +1643,7 @@ def backup_status(cfg: dict) -> dict:
             "last_id": st.get("last_id") or b.get("last_id", ""),
             "error": "" if st.get("ok", True) else st.get("error", ""),
             "error_at": "" if st.get("ok", True) else st.get("when", ""),
+            "verified": st.get("verified", ""), "verified_id": st.get("verified_id", ""),
             "key_protected": key_protected(cfg)}
 
 
@@ -1534,7 +1670,23 @@ def backup_auto(cfg: dict):
                     "error": str(getattr(e, "msg", e))[:400]})
                 return
             if vault_digest(cfg) == before:
-                return
+                break
+        # every so often, prove the newest snapshot really restores
+        try:
+            last = datetime.fromisoformat(read_state(BACKUP_STATE).get("verified", ""))
+            stale = (datetime.now().astimezone() - last).days >= VERIFY_EVERY_DAYS
+        except ValueError:
+            stale = True
+        if stale:
+            try:
+                backup_verify(cfg)
+            except Locked:
+                pass
+            except (ValueError, Die) as e:
+                st = read_state(BACKUP_STATE)
+                st.update(ok=False, when=now_iso(),
+                          error="the backup check failed: " + str(getattr(e, "msg", e))[:300])
+                write_state(BACKUP_STATE, st)
     finally:
         fh.close()
 
@@ -1567,6 +1719,21 @@ def cmd_backup(args):
     if not r["key"]:
         info("  The key is not in this snapshot. Without your key (or a teammate's), "
              "a restored vault cannot be opened — keep a copy of the key somewhere safe.")
+
+
+def cmd_backup_verify(args):
+    cfg = require_config()
+    r = _backup_cli(backup_verify, cfg, args.snapshot)
+    print(f"✓ Snapshot {r['id']} restores: every checksum matched and your key opens it "
+          f"({r['secrets']} secrets).")
+    print("  It is identical to the vault on this Mac." if r["current"] else
+          "  The vault on this Mac has changed since it was taken.")
+    if r["key"]:
+        print("  The key in it is the same encrypted key file as on this Mac."
+              if r["key_same"] else
+              "  The key in it differs from the key file on this Mac (older passphrase or key).")
+    else:
+        info("  It holds no key. Restoring it somewhere else needs your key from another copy.")
 
 
 def cmd_backup_config(args):
@@ -1644,6 +1811,7 @@ def cmd_backup_status(args):
     print(f"auto      {'after every change' if s['auto'] else 'off — run `envkeep backup` yourself'}")
     print(f"keeps     the newest {s['keep']} snapshots")
     print(f"last      {s['last'] or 'never'}")
+    print(f"checked   {s['verified'] or 'never — run `envkeep backup verify`'}")
     if s["error"]:
         print(f"problem   {s['error']}  ({s['error_at']})")
 
@@ -2459,7 +2627,7 @@ def cmd_log(args):
 PROJECT_FILE = ".envkeep"
 
 
-def repo_project() -> tuple:
+def repo_project(start: Path | None = None) -> tuple:
     """(project, file) from the nearest .envkeep at or above the current folder.
 
     The file names the vault project a repo uses — `project = storefront` — so
@@ -2467,7 +2635,7 @@ def repo_project() -> tuple:
     guess. It holds a name, never a value, and is meant to be committed.
     """
     try:
-        here = Path.cwd()
+        here = (start or Path.cwd()).resolve()
     except OSError:
         return "", None
     for folder in (here, *here.parents):
@@ -2541,16 +2709,7 @@ def cmd_list(args):
         names = [n for n in names if want <= set(secret_tags(data["secrets"][n]))]
     filtered = prefix or want
     if getattr(args, "json", False):          # for programs: everything but values
-        rows = []
-        for n in names:
-            e = data["secrets"][n]
-            parts = path_parts(n)
-            rows.append({"name": n, "project": "/".join(parts[:-1]), "key": parts[-1],
-                         "has_value": bool(secret_value(e)),
-                         "fields": sorted(secret_fields(e)),
-                         "has_notes": bool(secret_notes(e)),
-                         "tags": secret_tags(e), "changed": secret_changed(e),
-                         "rotate_days": secret_rotate_days(e), "due": rotation_due(e)})
+        rows = secret_rows(data, names)
         print(json.dumps(rows, indent=2))
         return
     if not names:
@@ -3125,6 +3284,334 @@ def cmd_scan(args):
     info(f"✓ No vault values in {files} file(s).")
 
 
+def project_env(data: dict, projects: str) -> dict:
+    """{ENV_NAME: value} for every secret under the comma-separated projects."""
+    out = {}
+    for prefix in projects.split(","):
+        pfx = path_parts(prefix)
+        for n, v in sorted(data["secrets"].items()):
+            if under_prefix(n, prefix) and secret_value(v) != "":
+                out["_".join(path_parts(n)[len(pfx):])] = secret_value(v)
+    return out
+
+
+def secret_rows(data: dict, names: list) -> list:
+    """What a program may know about each secret: everything but values."""
+    rows = []
+    for n in names:
+        e = data["secrets"][n]
+        parts = path_parts(n)
+        rows.append({"name": n, "project": "/".join(parts[:-1]), "key": parts[-1],
+                     "has_value": bool(secret_value(e)),
+                     "fields": sorted(secret_fields(e)),
+                     "has_notes": bool(secret_notes(e)),
+                     "tags": secret_tags(e), "changed": secret_changed(e),
+                     "rotate_days": secret_rotate_days(e), "due": rotation_due(e)})
+    return rows
+
+
+# --------------------------------------------------------------------------- #
+# Machine keys: one project's secrets for a sandbox, a CI job, another computer
+# --------------------------------------------------------------------------- #
+
+@mutating
+def cmd_machine_add(args):
+    """Give a machine its own key that opens only the named project(s)."""
+    cfg = require_config()
+    need("age")
+    need("age-keygen")
+    name = args.name.strip().lower()
+    if not MACHINE_NAME.match(name):
+        die("a machine name is lowercase letters, digits, - and _ (for example: e2b-tests).")
+    projects = [x.strip().strip("/") for x in args.projects.split(",") if x.strip()]
+    if not projects:
+        die("name at least one project. Usage: envkeep machine add NAME PROJECT[,PROJECT]")
+    key_out = Path(args.key_out).expanduser() if args.key_out else None
+    if key_out is None and not (have_tty() and sys.stdout.isatty()):
+        die("the new key would be printed, and this is not a terminal. Write it "
+            "to a file instead: --key-out PATH")
+    if key_out is not None and key_out.exists():
+        die(f"{key_out} already exists — choose another path.")
+    git_sync_pull(cfg)
+    data = decrypt_vault(cfg)
+    machines = data.setdefault("machines", {})
+    if name in machines:
+        die(f"a machine named '{name}' already exists. Remove it first to issue a new key.")
+    for proj in projects:
+        if not any(under_prefix(n, proj) for n in data["secrets"]):
+            info(f"warning: nothing is stored under '{proj}' yet.")
+    tmpdir = Path(tempfile.mkdtemp(prefix="envkeep-"))
+    try:
+        kf = tmpdir / "key"
+        r = subprocess.run(["age-keygen", "-o", str(kf)], capture_output=True, text=True)
+        if r.returncode != 0:
+            die(f"age-keygen failed: {r.stderr.strip()}")
+        secret = next(ln for ln in kf.read_text().splitlines()
+                      if ln.startswith("AGE-SECRET-KEY-"))
+        pub = subprocess.run(["age-keygen", "-y", str(kf)], capture_output=True,
+                             text=True).stdout.strip()
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    machines[name] = {"pubkey": pub, "projects": projects, "added": now_iso()}
+    encrypt_vault(cfg, data)
+    git_commit_push(cfg, f"add machine {name}")
+    log_access(cfg, "machine-add", f"{name} ({', '.join(projects)})")
+    bundle = machines_dir(cfg) / f"{name}.age"
+    print(f"✓ Machine '{name}' can read: {', '.join(projects)}", file=sys.stderr)
+    print(f"  bundle  {bundle}   (ciphertext; kept up to date on every change)",
+          file=sys.stderr)
+    if key_out is not None:
+        fd = os.open(str(key_out), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(secret + "\n")
+        print(f"  key     {key_out}   (this is the only copy)", file=sys.stderr)
+    else:
+        print("  key     shown once, below. Store it as a secret on that machine.",
+              file=sys.stderr)
+        print(secret)
+    print("  On the machine, with envkeep and age installed:\n"
+          f"    ENVKEEP_BUNDLE={name}.age ENVKEEP_MACHINE_KEY=… envkeep run "
+          f"{projects[0]} -- COMMAND", file=sys.stderr)
+
+
+def cmd_machine_list(args):
+    cfg = require_config()
+    machines = decrypt_vault(cfg).get("machines") or {}
+    if not machines:
+        info("(no machine keys — `envkeep machine add NAME PROJECT` makes one)")
+        return
+    for name in sorted(machines):
+        m = machines[name]
+        print(f"{name}\t {', '.join(m.get('projects', []))}\t added "
+              f"{m.get('added', '?')[:10]}\t {machines_dir(cfg) / (name + '.age')}")
+
+
+@mutating
+def cmd_machine_rm(args):
+    cfg = require_config()
+    git_sync_pull(cfg)
+    data = decrypt_vault(cfg)
+    machines = data.get("machines") or {}
+    if args.name not in machines:
+        die(f"no machine named '{args.name}'.")
+    gone = machines.pop(args.name)
+    if not machines:
+        data.pop("machines", None)
+    encrypt_vault(cfg, data)
+    git_commit_push(cfg, f"remove machine {args.name}")
+    log_access(cfg, "machine-remove", args.name)
+    print(f"✓ Removed machine '{args.name}' and its bundle.")
+    info(f"  A copy of the old bundle still opens with its key. If that key may "
+         f"have leaked, rotate the secrets under: {', '.join(gone.get('projects', []))}")
+
+
+def cmd_machine_export(args):
+    """Print a machine's bundle (ciphertext) so it can be copied to that machine."""
+    cfg = require_config()
+    f = machines_dir(cfg) / f"{args.name}.age"
+    if not f.is_file():
+        die(f"no machine named '{args.name}'.")
+    if args.output:
+        Path(args.output).expanduser().write_bytes(f.read_bytes())
+        print(f"✓ Wrote {args.output}  (ciphertext — safe to copy or commit)")
+    else:
+        sys.stdout.write(f.read_text())
+
+
+# --------------------------------------------------------------------------- #
+# MCP server: tools for an agent that never hand over a raw value
+# --------------------------------------------------------------------------- #
+
+MCP_TOOLS = [
+    {"name": "list_secrets",
+     "description": "List the secrets in the vault: names, projects, field names, tags "
+                    "and dates. Never values.",
+     "inputSchema": {"type": "object", "properties": {
+         "project": {"type": "string", "description": "only this project/folder"},
+         "tag": {"type": "string", "description": "only secrets with this tag"}}}},
+    {"name": "list_projects",
+     "description": "List the projects in the vault with how many secrets each holds.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "describe_secret",
+     "description": "Describe one secret without revealing it: the shape of its value "
+                    "(length, character set, short hash), its field names, notes, tags, "
+                    "when it last changed and when it is due to be rotated.",
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}},
+                     "required": ["name"]}},
+    {"name": "run_with_secrets",
+     "description": "Run a command with a project's secrets set as environment variables. "
+                    "Returns the exit code and the output, with any secret value that "
+                    "appears in it replaced by a placeholder. Use this instead of reading "
+                    "a secret: the command gets the value, the conversation does not.",
+     "inputSchema": {"type": "object", "properties": {
+         "command": {"description": "a shell command line, or a list of arguments",
+                     "anyOf": [{"type": "string"},
+                               {"type": "array", "items": {"type": "string"}}]},
+         "project": {"type": "string",
+                     "description": "project name(s), comma-separated. Default: the one "
+                                    "named in the .envkeep file at or above cwd"},
+         "cwd": {"type": "string", "description": "folder to run in"},
+         "timeout_seconds": {"type": "integer", "description": "default 120, at most 1800"}},
+         "required": ["command"]}},
+    {"name": "scan_for_leaks",
+     "description": "Check a file or folder for secret values left in plain text. Reports "
+                    "the file, line and the secret's name, never the value.",
+     "inputSchema": {"type": "object", "properties": {
+         "path": {"type": "string"},
+         "include_ignored": {"type": "boolean",
+                             "description": "also read files git ignores"}},
+         "required": ["path"]}},
+]
+MCP_OUTPUT_LIMIT = 30_000
+
+
+def redact(text: bytes, needles: list) -> str:
+    for needle, what in needles:
+        if needle in text:
+            text = text.replace(needle, f"[redacted: {what}]".encode())
+    out = text.decode(errors="replace")
+    if len(out) > MCP_OUTPUT_LIMIT:
+        out = out[:MCP_OUTPUT_LIMIT] + f"\n… ({len(out) - MCP_OUTPUT_LIMIT} more characters cut)"
+    return out
+
+
+def mcp_call(cfg: dict, tool: str, a: dict) -> str:
+    data = decrypt_vault(cfg)
+    names = sorted(data["secrets"])
+    if tool == "list_secrets":
+        if a.get("project"):
+            names = [n for n in names if under_prefix(n, a["project"])]
+        if a.get("tag"):
+            names = [n for n in names if norm_tag(a["tag"]) in secret_tags(data["secrets"][n])]
+        return json.dumps(secret_rows(data, names), indent=1)
+    if tool == "list_projects":
+        counts = {}
+        for n in names:
+            proj = "/".join(path_parts(n)[:-1]) or "(no project)"
+            counts[proj] = counts.get(proj, 0) + 1
+        return json.dumps(counts, indent=1)
+    if tool == "describe_secret":
+        name = match_name(data["secrets"], a.get("name") or "")
+        if name is None:
+            raise ValueError(f'no secret named "{a.get("name")}". Use list_secrets.')
+        entry = data["secrets"][name]
+        log_access(cfg, "show", name, "mcp")
+        row = secret_rows(data, [name])[0]
+        row.update(shape=value_shape(secret_value(entry)) if secret_value(entry) else "",
+                   notes=secret_notes(entry), earlier_values=len(secret_history(entry)))
+        return json.dumps(row, indent=1)
+    if tool == "scan_for_leaks":
+        needles = scan_needles(data)
+        lines, files = [], 0
+        for label, load in scan_targets([a.get("path") or "."], bool(a.get("include_ignored"))):
+            try:
+                if Path(label).stat().st_size > SCAN_MAX_BYTES:
+                    continue
+                blob = load()
+            except OSError:
+                continue
+            files += 1
+            lines += [f"{label}:{line}  holds {what}" for line, what in scan_blob(blob, needles)]
+        log_access(cfg, "scan", f"{len(lines)} found in {files} file(s)", "mcp")
+        return "\n".join(lines + [f"{len(lines)} found in {files} file(s)."])
+    if tool == "run_with_secrets":
+        command = a.get("command")
+        if not command or not isinstance(command, (str, list)):
+            raise ValueError("command is required: a shell command line or a list of arguments")
+        cwd = a.get("cwd") or None
+        if cwd and not Path(cwd).is_dir():
+            raise ValueError(f"no such folder: {cwd}")
+        project = a.get("project") or repo_project(Path(cwd) if cwd else None)[0]
+        if not project:
+            raise ValueError("no project given, and no .envkeep file at or above the folder. "
+                             "Pass project, or use list_projects to find it.")
+        extra = project_env(data, project)
+        if not extra:
+            raise ValueError(f"no secrets under '{project}'. Use list_projects.")
+        try:
+            timeout = max(1, min(1800, int(a.get("timeout_seconds") or 120)))
+        except (TypeError, ValueError):
+            timeout = 120
+        log_access(cfg, "run", f"{project} ({len(extra)})", "mcp")
+        env = dict(os.environ)
+        env.update(extra)
+        try:
+            r = subprocess.run(command, shell=isinstance(command, str), cwd=cwd, env=env,
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+            code, out, err = r.returncode, r.stdout, r.stderr
+        except subprocess.TimeoutExpired as e:
+            code, out, err = f"none (stopped after {timeout}s)", e.stdout or b"", e.stderr or b""
+        except OSError as e:
+            raise ValueError(f"could not run the command: {e.strerror or e}")
+        needles = scan_needles(data)
+        return (f"exit code: {code}\n--- stdout ---\n{redact(out, needles)}\n"
+                f"--- stderr ---\n{redact(err, needles)}")
+    raise ValueError(f"unknown tool: {tool}")
+
+
+def cmd_mcp(args):
+    """Serve the vault to an agent over the Model Context Protocol (stdio).
+
+        claude mcp add envkeep -- envkeep mcp
+
+    The tools list, describe, scan and run commands with secrets. None of them
+    returns a raw value.
+    """
+    cfg = require_config()
+    out = sys.stdout
+    sys.stdout = sys.stderr                  # nothing but protocol on the real stdout
+
+    def send(msg):
+        out.write(json.dumps(msg) + "\n")
+        out.flush()
+
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError:
+            send({"jsonrpc": "2.0", "id": None,
+                  "error": {"code": -32700, "message": "parse error"}})
+            continue
+        if not isinstance(req, dict):
+            continue
+        rid, method, params = req.get("id"), req.get("method"), req.get("params") or {}
+        if rid is None:                      # a notification: nothing to answer
+            continue
+        if method == "initialize":
+            send({"jsonrpc": "2.0", "id": rid, "result": {
+                "protocolVersion": params.get("protocolVersion") or "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "envkeep", "version": __version__},
+                "instructions": "Secrets for this machine's projects. Prefer "
+                                "run_with_secrets: it gives a command the values "
+                                "without putting them in the conversation."}})
+        elif method == "ping":
+            send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        elif method == "tools/list":
+            send({"jsonrpc": "2.0", "id": rid, "result": {"tools": MCP_TOOLS}})
+        elif method == "tools/call":
+            try:
+                text, failed = mcp_call(cfg, params.get("name") or "",
+                                        params.get("arguments") or {}), False
+            except Locked:
+                text, failed = ("The vault is locked. A person has to unlock it: "
+                                "`envkeep unlock` in a terminal, or the Envkeep app."), True
+            except (ValueError, SystemExit) as e:
+                text, failed = str(getattr(e, "msg", None) or e), True
+            send({"jsonrpc": "2.0", "id": rid, "result": {
+                "content": [{"type": "text", "text": text}], "isError": failed}})
+        else:
+            send({"jsonrpc": "2.0", "id": rid,
+                  "error": {"code": -32601, "message": f"method not found: {method}"}})
+
+
+# --------------------------------------------------------------------------- #
+# Running a command with secrets, and key rotation
+# --------------------------------------------------------------------------- #
+
 def cmd_run(args):
     """Run a command with a project's secrets in its environment.
 
@@ -3142,16 +3629,13 @@ def cmd_run(args):
     if not command:
         die("nothing to run. Usage: envkeep run PROJECT -- COMMAND [ARGS…]")
     data = decrypt_vault(cfg)
-    env = dict(os.environ)
-    found = 0
-    for prefix in args.prefix.split(","):
-        pfx = path_parts(prefix)
-        for n, v in sorted(data["secrets"].items()):
-            if under_prefix(n, prefix) and secret_value(v) != "":
-                env["_".join(path_parts(n)[len(pfx):])] = secret_value(v)
-                found += 1
+    extra = project_env(data, args.prefix)
+    found = len(extra)
     if not found:
         die(f"no secrets under '{args.prefix}'. Try `envkeep folders`.")
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("ENVKEEP_MACHINE_KEY", "ENVKEEP_MACHINE_KEY_FILE")}
+    env.update(extra)
     log_access(cfg, "run", f"{args.prefix} ({found})")
     try:
         os.execvpe(command[0], command, env)
@@ -3503,6 +3987,10 @@ def cmd_rotate_identity(args):
     print("  If the old key may be compromised, rotate the secret VALUES too.")
 
 
+# --------------------------------------------------------------------------- #
+# The app's local server
+# --------------------------------------------------------------------------- #
+
 REENTER_HTML = """<!doctype html><meta charset="utf-8"><title>Envkeep</title>
 <p style="font:14px -apple-system,system-ui,sans-serif;margin:48px">Open Envkeep from
 the app, or use the link that <code>envkeep gui</code> printed. It carries the session token.</p>
@@ -3663,6 +4151,9 @@ def cmd_gui(args):
                          "trash_days": TRASH_DAYS,
                          "sync": read_state(SYNC_STATE),
                          "backup": backup_status(cfg),
+                         "machines": [{"name": n, "projects": m.get("projects", []),
+                                       "added": m.get("added", "")}
+                                      for n, m in sorted((data.get("machines") or {}).items())],
                          "git": is_git_repo(cfg),
                          "cache": cfg.get("cache", "none"),
                          "members": read_recipients(cfg),
@@ -3805,6 +4296,24 @@ def cmd_gui(args):
                         secret=payload.get("secret") or None,
                         with_key=bool(payload.get("with_key")))
                     self._send(200, json.dumps(backup_status(cfg)))
+                    return
+                if path == "/api/backup/verify":
+                    r = backup_verify(cfg)
+                    self._send(200, json.dumps({**r, **backup_status(cfg)}))
+                    return
+                if path == "/api/machine-remove":
+                    git_sync_pull(cfg)
+                    data = decrypt_vault(cfg)
+                    name = payload.get("name") or ""
+                    if name not in (data.get("machines") or {}):
+                        raise ValueError(f"no machine named '{name}'")
+                    data["machines"].pop(name)
+                    if not data["machines"]:
+                        data.pop("machines")
+                    encrypt_vault(cfg, data)
+                    git_commit_push(cfg, f"remove machine {name} (gui)")
+                    log_access(cfg, "machine-remove", name, "gui")
+                    self._send(200, json.dumps({"ok": True}))
                     return
                 if path == "/api/backup/run":
                     r = backup_run(cfg, source="gui")
@@ -4982,6 +5491,7 @@ const ACT={get:'Read',reveal:'Revealed',add:'Added',update:'Changed',remove:'Del
   autolock:'Auto-locked',sync:'Synced','add-member':'Member added','remove-member':'Member removed',
   'rotate-identity':'Key rotated','protect-key':'Passphrase set','unprotect-key':'Passphrase removed',
   '2fa-enable':'2FA turned on','2fa-disable':'2FA turned off',env:'Project loaded',show:'Inspected',backup:'Backed up',
+  'machine-add':'Machine key added','machine-remove':'Machine key removed','backup-verify':'Backup checked',
   restore:'Restored',purge:'Deleted forever',run:'Command run',scan:'Scanned for leaks',remind:'Reminder changed','auto-unlock':'Automatic unlock'};
 const ACT_W=new Set(['add','update','field','note','tag','rename','import','add-member','rotate-identity','protect-key','2fa-enable','restore','remind']);
 const ACT_D=new Set(['remove','remove-member','unprotect-key','2fa-disable','purge']);
@@ -5166,7 +5676,16 @@ function renderSettings(){
     opt('Appearance','Follow macOS, or pick one.',
       seg([['auto','Auto'],['light','Light'],['dark','Dark']],theme,v=>{localStorage.setItem('envkeep-theme',v);applyTheme();render();})));
 
-  body.append(h('div',{class:'settings'},protection,tf,kp,backupSection(j),team,here));
+  const ms=(S.data&&S.data.machines)||[];
+  const machines=h('section',null,h('h2',null,'Machine keys',h('span',{class:'state'},String(ms.length))),
+    h('p',{class:'lede'},'A key for a sandbox, a CI job or another computer. It opens only the projects it was given, and it cannot change anything.'),
+    ms.length?h('div',{class:'kv'},ms.map(m=>h('div',{class:'kv-row'},
+      h('span',{class:'k',title:m.name},m.name),h('span',{class:'v',title:m.projects.join(', ')},m.projects.join(', ')),
+      h('button',{class:'icon danger',title:'Remove '+m.name,html:I.trash,onclick:async()=>{
+        if(!await confirmBox('Remove '+m.name+'?','Its bundle is deleted. A copy that machine already holds still opens with its key, so rotate those secrets if the key may have leaked.','Remove machine',true))return;
+        try{await api('/api/machine-remove',{name:m.name});toast('Removed '+m.name);await load(true);render();}catch(e){fail(e);}}})))):null,
+    h('p',{class:'hint'},'Make one with envkeep machine add NAME PROJECT --key-out FILE. The key is shown once, so it is created from the command line.'));
+  body.append(h('div',{class:'settings'},protection,tf,kp,backupSection(j),team,machines,here));
   return pane;
 }
 
@@ -5193,7 +5712,8 @@ function backupSection(j){
       catch(e){fail(e);}
       render();}},'Back up now');
     sec.append(h('div',{class:'kv'},
-      [['Bucket',b.bucket+(b.transport==='wrangler'?' (through wrangler)':'')],['Last backup',when],['Your key',keyLine]].map(([k,v])=>
+      [['Bucket',b.bucket+(b.transport==='wrangler'?' (through wrangler)':'')],['Last backup',when],
+       ['Last checked',b.verified?fmtWhen(b.verified)+'. It restored and your key opened it':'Never'],['Your key',keyLine]].map(([k,v])=>
         h('div',{class:'cmd'},h('span',{class:'what'},k),h('code',{title:v},v)))),
       b.error?h('p',{class:'hint warn'},'The last backup did not finish: '+b.error):null,
       opt('Back up after every change','Runs in the background a moment after you save, from the app or the command line.',
@@ -5203,7 +5723,13 @@ function backupSection(j){
         h('input',{class:'field num',type:'number',min:1,value:b.keep,'aria-label':'Snapshots to keep',
           onchange:async e=>{try{S.backup=await api('/api/backup/config',{keep:Math.max(1,parseInt(e.target.value||'30',10))});
             toast('Keeping the newest '+S.backup.keep+' snapshots');}catch(err){fail(err);}render();}})),
-      h('div',{class:'inline'},btn,h('button',{class:'btn quiet',onclick:()=>{S.backupEdit=true;render();}},'Change bucket')),
+      h('div',{class:'inline'},btn,
+        h('button',{class:'btn',onclick:async e=>{const t=e.currentTarget;t.disabled=true;t.textContent='Checking…';
+          try{const r=await api('/api/backup/verify',{});S.backup=r;
+            toast('Snapshot '+r.id+' restores, and your key opens it');}
+          catch(err){fail(err);}
+          render();}},'Check the latest backup'),
+        h('button',{class:'btn quiet',onclick:()=>{S.backupEdit=true;render();}},'Change bucket')),
       b.with_key&&b.key_protected?null:h('p',{class:'hint'},'Without your key, a restored vault cannot be opened. Keep a copy of the key somewhere safe, or set a passphrase and include it here.'),
       h('p',{class:'hint'},'Restore with envkeep backup restore --to a-new-folder.'));
     return sec;
@@ -5474,6 +6000,7 @@ def build_parser() -> argparse.ArgumentParser:
                "  envkeep backup                  take a snapshot\n"
                "  envkeep backup list             snapshots in the bucket\n"
                "  envkeep backup restore --to DIR download + verify the latest\n"
+               "  envkeep backup verify           prove the latest snapshot restores\n"
                "  envkeep backup status\n"
                "  envkeep backup auto on|off      after every change (default on)\n"
                "  envkeep backup keep N           snapshots to keep (default 30)\n")
@@ -5500,6 +6027,9 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--to", required=True, metavar="DIR", help="an empty or new folder")
     b.add_argument("--snapshot", help="snapshot id (default: the latest)")
     b.set_defaults(func=cmd_backup_restore)
+    b = bsub.add_parser("verify", help="prove the latest snapshot restores and opens")
+    b.add_argument("--snapshot", help="snapshot id (default: the latest)")
+    b.set_defaults(func=cmd_backup_verify)
     b = bsub.add_parser("status", help="show the backup settings and the last run")
     b.set_defaults(func=cmd_backup_status)
     b = bsub.add_parser("auto", help="back up after every change: on (default) or off")
@@ -5541,6 +6071,39 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--within", type=int, default=14, metavar="DAYS",
                    help="look this many days ahead (default 14)")
     s.set_defaults(func=cmd_due)
+
+    s = sub.add_parser(
+        "machine", help="keys for sandboxes, CI and other computers: one project each",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="  envkeep machine add e2b-tests storefront --key-out ./e2b.key\n"
+               "  envkeep machine export e2b-tests -o e2b-tests.age\n"
+               "then, on that machine (needs envkeep and age, nothing else):\n"
+               "  ENVKEEP_BUNDLE=e2b-tests.age ENVKEEP_MACHINE_KEY=… \\\n"
+               "      envkeep run storefront -- npm test\n"
+               "the machine can read those projects and nothing else, and cannot write.\n")
+    msub = s.add_subparsers(dest="machine_cmd", required=True)
+    m = msub.add_parser("add", help="issue a key that opens only the named project(s)")
+    m.add_argument("name")
+    m.add_argument("projects", metavar="PROJECT[,PROJECT]")
+    m.add_argument("--key-out", metavar="PATH", help="write the new key to this file (0600)")
+    m.set_defaults(func=cmd_machine_add)
+    m = msub.add_parser("list", help="machines and what each can read")
+    m.set_defaults(func=cmd_machine_list)
+    m = msub.add_parser("rm", help="remove a machine and its bundle")
+    m.add_argument("name")
+    m.set_defaults(func=cmd_machine_rm)
+    m = msub.add_parser("export", help="print a machine's bundle (ciphertext)")
+    m.add_argument("name")
+    m.add_argument("-o", "--output", metavar="FILE")
+    m.set_defaults(func=cmd_machine_export)
+
+    s = sub.add_parser(
+        "mcp", help="serve the vault to an agent over MCP (no tool returns a value)",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="  claude mcp add envkeep -- envkeep mcp\n"
+               "tools: list_secrets, list_projects, describe_secret,\n"
+               "       run_with_secrets, scan_for_leaks\n")
+    s.set_defaults(func=cmd_mcp)
 
     s = sub.add_parser(
         "scan", help="find vault values left in files, logs or a commit",

@@ -48,6 +48,8 @@ So you can just tell your coding agent:
 | ⛔ **Decrypt-on-demand** | No plaintext cache by default; optional Keychain cache + one-click **Lock**. |
 | 📥 **Import** | `envkeep import ./my-app` scans `.env` files and pulls them in (dry-run first). |
 | 📜 **Audit log** | Every read/write is logged with the agent and folder it came from — names only, never values. Browse and filter it in the app under Activity. |
+| 🤖 **MCP server** | `envkeep mcp` gives an agent tools to list secrets and run commands with them. No tool returns a raw value. |
+| 📦 **Machine keys** | A sandbox, CI job or second computer gets a key that opens one project and nothing else, read-only. |
 | 🕵️ **Leak check** | `envkeep scan` finds vault values left in files, logs or a commit, and names the secret without printing it. |
 | ☁️ **Offsite backup** | Copies the encrypted vault to a Cloudflare R2 bucket you own after every change. Only ciphertext is uploaded. |
 | ↩️ **Undo** | A deleted secret can be restored for 30 days, and the last five values of each secret are kept. |
@@ -159,6 +161,17 @@ envkeep run  -- npm test                 # …after which no project name is nee
 envkeep env                              # same for env
 envkeep list --json                      # names, fields, tags, dates for programs; never values
 
+# an MCP server for agents: list, describe, scan, and run commands with secrets.
+# no tool hands back a raw value, and command output has values redacted
+claude mcp add envkeep -- envkeep mcp
+
+# a sandbox, CI job or another computer: a key that opens one project, read-only
+envkeep machine add e2b-tests my-app --key-out ./e2b-tests.key
+envkeep machine export e2b-tests -o e2b-tests.age      # ciphertext, safe to copy
+envkeep machine list | rm e2b-tests
+#   …then on that machine (needs only envkeep + age):
+#   ENVKEEP_BUNDLE=e2b-tests.age ENVKEEP_MACHINE_KEY=AGE-SECRET-KEY-… envkeep run my-app -- npm test
+
 # leak check: is a vault value sitting in plain text somewhere?
 envkeep scan                             # this folder (what git would track)
 envkeep scan --staged                    # what is about to be committed
@@ -186,7 +199,7 @@ envkeep pubkey | members | add-member alice age1…
 envkeep remove-member alice              # revoke a member + re-encrypt
 envkeep rotate-identity                  # new vault key + re-encrypt (key rotation)
 envkeep gui                              # the same UI in your browser
-envkeep backup [setup|list|restore|status|auto on/off|keep N]   # offsite backup (see below)
+envkeep backup [setup|list|restore|verify|status|auto on/off|keep N]   # offsite backup (see below)
 
 # security
 envkeep protect-key      # encrypt the vault key with a passphrase
@@ -249,6 +262,7 @@ What is uploaded, and nothing else:
 - A backup runs in the background after every change to the vault, from the app or the CLI (`envkeep backup auto off` to stop that). If one fails, the app says so in the sidebar and `envkeep backup status` shows why.
 - `restore` downloads into an empty folder, checks every file against the snapshot's SHA-256, and never touches the live vault.
 - With `--wrangler`, envkeep holds no Cloudflare credential at all. With an access key, its secret is kept in the Keychain, not in `config.json`.
+- `envkeep backup verify` proves a snapshot restores: it downloads it, checks every checksum and opens the vault in it with your key, keeping nothing. This also runs by itself about once a week after a backup, and a failure shows in the app.
 - A vault backup is only as useful as your access to a key that opens it. Either include the passphrase-encrypted key, or keep the key somewhere else you trust.
 
 
@@ -283,6 +297,8 @@ One-click presets in Settings:
 ### Other
 - **Clipboard auto-clear** — copied secret *values* are wiped from the pasteboard ~45s later (native app).
 - **Audit log** — every read/write is appended to `~/.config/envkeep/access.log` (names + actions, **never values**), with who asked: the program that ran envkeep and the folder it ran in, e.g. `claude in ~/code/storefront`. Browse and filter it in the app under **Activity**. The label is for reading the log, not a security boundary; a caller can name itself with `ENVKEEP_AGENT`.
+- **Machine keys** — `envkeep machine add NAME PROJECT` writes `machines/NAME.age` in the vault folder: only that project's current values, encrypted to that machine's key alone, rewritten on every change. With `ENVKEEP_BUNDLE` and `ENVKEEP_MACHINE_KEY` set, envkeep on the other machine reads from the bundle and refuses every write. The key is written to a file or shown once in a terminal, never printed into an agent's transcript. Removing a machine deletes its bundle, but a copy it already holds still opens, so rotate what it could read if the key may have leaked.
+- **MCP server** — `envkeep mcp` (stdio). Tools: `list_secrets`, `list_projects`, `describe_secret`, `run_with_secrets`, `scan_for_leaks`. `run_with_secrets` puts the values in the command's environment and replaces any that appear in its output with a placeholder. This narrows what reaches the conversation; an agent with a shell can still run `envkeep get`.
 - **Leak check** — `envkeep scan` looks for vault values (current, earlier, and secret-looking fields) in files and reports the file, line and secret name. It exits 1 when it finds something, so it works as a pre-commit hook (`envkeep scan --install-hook`). If the vault is locked the hook lets the commit through with a warning rather than blocking work.
 - **Revealed values hide themselves** — a value shown in the app is masked again after a minute.
 - **The app's page is locked down** — a Content-Security-Policy allows only the page's own script and only requests back to the local server, and the session token is removed from the address bar once the page has loaded.
@@ -300,23 +316,31 @@ One-click presets in Settings:
 
 ## 🧪 Development
 
-`envkeep` ships as one stdlib-only file, so the app's page is embedded in it. Edit the
-source and rebuild:
+`envkeep` ships as one stdlib-only file, built from parts so it can be reviewed:
 
 ```bash
+$EDITOR src/70_backup.py          # the script, in sections (joined in name order)
 $EDITOR gui/index.html            # the app's page (HTML, CSS, JS)
-python3 scripts/build.py          # embed it into ./envkeep
+python3 scripts/build.py          # write ./envkeep from both — never edit it by hand
 python3 -m unittest discover tests   # end-to-end tests, throwaway vaults only
 node scripts/test-e2b.mjs            # the same suite in an e2b cloud sandbox
+node tests/ui.test.mjs               # the app's page in a real browser (needs Playwright)
 ```
+
+The parts in `src/` are sections of one script, not importable modules: they share a
+namespace exactly as they do in the built file. CI fails if `envkeep` and its sources
+drift apart.
 
 `test-e2b.mjs` uploads the tracked source to a fresh [e2b](https://e2b.dev) sandbox and
 runs the suite there, so nothing heavy runs on your machine. It needs the e2b CLI signed
 in (or `E2B_API_KEY`). The sandbox is Linux, so the Keychain tests are skipped there and
 run in CI on macOS.
 
-CI fails if `envkeep` and `gui/index.html` drift apart. To run the Mac app against a
-working copy: `ENVKEEP_BIN="$PWD/envkeep" ./Envkeep.app/Contents/MacOS/Envkeep`.
+To run the Mac app against a working copy:
+`ENVKEEP_BIN="$PWD/envkeep" ./Envkeep.app/Contents/MacOS/Envkeep`.
+
+To release: `scripts/release.sh 1.2.0` tags the version, pushes the tag and fills in
+the checksum in `Formula/envkeep.rb`.
 
 ## 📦 Requirements
 

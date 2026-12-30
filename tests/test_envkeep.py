@@ -1367,5 +1367,222 @@ class LeakScan(Case):
         self.assertEqual(hook.read_text(), "#!/bin/sh\necho mine\n")
 
 
+class MachineKeys(Case):
+    def setUp(self):
+        super().setUp()
+        self.m = self.machine().init()
+        self.m.set("app/API_KEY", "app-secret-1")
+        self.m.set("other/TOKEN", "not-for-the-machine")
+        self.key = self.tmp / "ci.key"
+        self.m.ok("machine", "add", "ci", "app", "--key-out", str(self.key))
+        self.bundle = self.m.vault / "machines" / "ci.age"
+
+    def sandbox(self, *args, key=None, stdin=None):
+        """envkeep as a sandbox has it: no config, no vault, just bundle + key."""
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.tmp / "nohome"),
+               "XDG_CONFIG_HOME": str(self.tmp / "empty-config"),
+               "ENVKEEP_BUNDLE": str(self.bundle),
+               "ENVKEEP_MACHINE_KEY": key or self.key.read_text().strip()}
+        return subprocess.run([sys.executable, ENVKEEP, *args], env=env, text=True,
+                              input=stdin, stdin=None if stdin is not None else subprocess.DEVNULL,
+                              capture_output=True, timeout=60)
+
+    def test_the_machine_reads_its_project_and_nothing_else(self):
+        self.assertEqual(self.key.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(self.bundle.read_text().startswith("-----BEGIN AGE ENCRYPTED FILE-----"))
+        r = self.sandbox("get", "app/API_KEY")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "app-secret-1"), r.stderr)
+        self.assertEqual(self.sandbox("list").stdout.split(), ["app/API_KEY"])
+        self.assertNotEqual(self.sandbox("get", "other/TOKEN").returncode, 0)
+        r = self.sandbox("run", "app", "--", sys.executable, "-c",
+                         "import os;print(os.environ['API_KEY'], 'ENVKEEP_MACHINE_KEY' in os.environ)")
+        self.assertEqual(r.stdout.split(), ["app-secret-1", "False"], r.stderr)
+
+    def test_the_machine_cannot_write(self):
+        r = self.sandbox("set", "app/NEW", stdin="x")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("read-only", r.stderr)
+        self.assertNotEqual(self.sandbox("rm", "app/API_KEY").returncode, 0)
+
+    def test_the_bundle_follows_the_vault_and_carries_no_history(self):
+        self.m.set("app/API_KEY", "app-secret-2")
+        self.m.set("app/ADDED", "later")
+        self.assertEqual(self.sandbox("get", "app/API_KEY").stdout.strip(), "app-secret-2")
+        self.assertEqual(self.sandbox("get", "app/ADDED").stdout.strip(), "later")
+        plain = subprocess.run(["age", "-d", "-i", str(self.key), str(self.bundle)],
+                               capture_output=True, text=True).stdout
+        self.assertNotIn("app-secret-1", plain)            # the earlier value
+        self.assertNotIn("not-for-the-machine", plain)
+        self.assertEqual(self.m.ok("machine", "export", "ci"), self.bundle.read_text())
+
+    def test_another_key_does_not_open_it_and_removal_deletes_the_bundle(self):
+        other = self.tmp / "other.key"
+        self.m.ok("machine", "add", "second", "other", "--key-out", str(other))
+        r = self.sandbox("get", "app/API_KEY", key=other.read_text().strip())
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("ci", self.m.ok("machine", "list"))
+        self.m.ok("machine", "rm", "ci")
+        self.assertFalse(self.bundle.exists())
+        self.assertTrue((self.m.vault / "machines" / "second.age").exists())
+        self.assertEqual(self.m.get("app/API_KEY"), "app-secret-1")
+
+    def test_a_key_is_never_printed_into_a_transcript(self):
+        r = self.m.run("machine", "add", "noisy", "app")       # no terminal, no --key-out
+        self.assertNotEqual(r.returncode, 0)
+        self.assertNotIn("AGE-SECRET-KEY", r.stdout + r.stderr)
+        self.assertNotIn("noisy", self.m.ok("machine", "list"))
+        r = self.m.run("machine", "add", "ci", "app", "--key-out", str(self.tmp / "x.key"))
+        self.assertNotEqual(r.returncode, 0)                   # the name is taken
+        self.assertNotEqual(self.m.run("machine", "add", "Bad Name", "app", "--key-out",
+                                       str(self.tmp / "y.key")).returncode, 0)
+
+    def test_the_app_lists_and_removes_machines(self):
+        g = self.m.gui()
+        self.assertEqual(g.ok("/api/list")["machines"][0]["name"], "ci")
+        self.assertEqual(g.ok("/api/list")["machines"][0]["projects"], ["app"])
+        g.ok("/api/machine-remove", {"name": "ci"})
+        self.assertEqual(g.ok("/api/list")["machines"], [])
+        self.assertFalse(self.bundle.exists())
+
+
+class McpServer(Case):
+    VALUE = "mcp-secret-value-123"
+
+    def setUp(self):
+        super().setUp()
+        self.m = self.machine().init()
+        self.m.set("app/API_KEY", self.VALUE)
+        self.m.set("other/TOKEN", "other-token-456789")
+        self.n = 0
+
+    def talk(self, *requests, cwd=None):
+        """Send JSON-RPC requests, return (responses by id, raw output)."""
+        lines = [json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                             "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                                        "clientInfo": {"name": "t", "version": "0"}}}),
+                 json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})]
+        for method, params in requests:
+            self.n += 1
+            lines.append(json.dumps({"jsonrpc": "2.0", "id": self.n, "method": method,
+                                     "params": params}))
+        r = self.m.run("mcp", stdin="\n".join(lines) + "\n", cwd=cwd)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        replies = [json.loads(ln) for ln in r.stdout.splitlines()]      # protocol only
+        return {x["id"]: x for x in replies}, r.stdout
+
+    def call(self, tool, arguments=None, cwd=None):
+        replies, raw = self.talk(("tools/call", {"name": tool, "arguments": arguments or {}}),
+                                 cwd=cwd)
+        res = replies[self.n]["result"]
+        return res["content"][0]["text"], res["isError"], raw
+
+    def test_handshake_and_tool_list(self):
+        replies, _ = self.talk(("tools/list", {}), ("ping", {}), ("nope/nothing", {}))
+        self.assertEqual(replies[0]["result"]["serverInfo"]["name"], "envkeep")
+        self.assertEqual(len(replies), 4)                    # the notification got no reply
+        tools = {t["name"] for t in replies[1]["result"]["tools"]}
+        self.assertEqual(tools, {"list_secrets", "list_projects", "describe_secret",
+                                 "run_with_secrets", "scan_for_leaks"})
+        self.assertEqual(replies[2]["result"], {})
+        self.assertEqual(replies[3]["error"]["code"], -32601)
+
+    def test_listing_and_describing_never_carry_a_value(self):
+        text, err, raw = self.call("list_secrets", {"project": "app"})
+        self.assertFalse(err)
+        self.assertEqual([r["name"] for r in json.loads(text)], ["app/API_KEY"])
+        text, err, raw2 = self.call("describe_secret", {"name": "app api key"})
+        self.assertIn("20 chars", json.loads(text)["shape"])
+        text, err, raw3 = self.call("list_projects")
+        self.assertEqual(json.loads(text), {"app": 1, "other": 1})
+        self.assertNotIn(self.VALUE, raw + raw2 + raw3)
+        self.assertTrue(self.call("describe_secret", {"name": "nope"})[1])
+        self.assertTrue(self.call("no_such_tool")[1])
+
+    def test_a_command_gets_the_value_and_the_reply_does_not(self):
+        code = "import os,sys;print('key is', os.environ['API_KEY']);sys.stderr.write(os.environ['API_KEY']);sys.exit(3)"
+        text, err, raw = self.call("run_with_secrets", {
+            "command": [sys.executable, "-c", code], "project": "app"})
+        self.assertFalse(err)
+        self.assertIn("exit code: 3", text)
+        self.assertIn("key is [redacted: the value of app/API_KEY]", text)
+        self.assertNotIn(self.VALUE, raw)
+        text, err, raw = self.call("run_with_secrets", {
+            "command": "test -n \"$API_KEY\" && test -z \"$TOKEN\" && echo scoped", "project": "app"})
+        self.assertIn("scoped", text)
+        log = (self.m.cfg_dir / "access.log").read_text()
+        self.assertIn("mcp\trun\tapp (1)", log)
+
+    def test_the_project_comes_from_the_repo_and_a_missing_one_is_an_error(self):
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        text, err, _ = self.call("run_with_secrets", {"command": "echo hi", "cwd": str(repo)})
+        self.assertTrue(err)
+        self.assertIn(".envkeep", text)
+        (repo / ".envkeep").write_text("project = other\n")
+        text, err, _ = self.call("run_with_secrets", {
+            "command": "echo ${#TOKEN}", "cwd": str(repo)})
+        self.assertFalse(err)
+        self.assertIn("18", text)
+
+    def test_scan_and_timeout(self):
+        folder = self.tmp / "files"
+        folder.mkdir()
+        (folder / "a.txt").write_text(f"x\n{self.VALUE}\n")
+        text, err, raw = self.call("scan_for_leaks", {"path": str(folder)})
+        self.assertIn("a.txt:2", text)
+        self.assertIn("app/API_KEY", text)
+        self.assertNotIn(self.VALUE, raw)
+        text, err, _ = self.call("run_with_secrets", {
+            "command": "sleep 5", "project": "app", "timeout_seconds": 1})
+        self.assertIn("stopped after 1s", text)
+
+
+class BackupVerify(Backup):
+    def test_a_good_snapshot_is_proved_restorable(self):
+        self.assertEqual(self.setup_backup().returncode, 0)
+        self.m.ok("backup")
+        out = self.m.ok("backup", "verify")
+        self.assertIn("restores", out)
+        self.assertIn("identical to the vault", out)
+        self.assertNotIn("s3cret", out)
+        self.assertTrue(json.loads((self.m.cfg_dir / ".backup-state").read_text())["verified"])
+        self.assertNotIn("never", [ln for ln in self.m.ok("backup", "status").splitlines()
+                                   if ln.startswith("checked")][0])
+        self.m.set("app/NEWER", "x")
+        self.assertIn("has changed since", self.m.ok("backup", "verify"))
+        leftovers = [p for p in Path(tempfile.gettempdir()).glob("envkeep-verify-*")]
+        self.assertEqual(leftovers, [])
+
+    def test_a_damaged_or_foreign_snapshot_fails_the_check(self):
+        self.assertEqual(self.setup_backup().returncode, 0)
+        self.m.ok("backup")
+        key = next(k for k in self.bucket.objects if k.endswith("vault.age"))
+        good = self.bucket.objects[key]
+        self.bucket.objects[key] = good[:-4] + b"XXXX"
+        r = self.m.run("backup", "verify")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("checksum", r.stderr)
+        # intact files, but encrypted to somebody else's key
+        other = self.machine("b").init()
+        other.set("x/Y", "z")
+        foreign = (other.vault / "vault.age").read_bytes()
+        self.bucket.objects[key] = foreign
+        mkey = next(k for k in self.bucket.objects if k.endswith("manifest.json"))
+        manifest = json.loads(self.bucket.objects[mkey])
+        manifest["files"]["vault.age"]["sha256"] = hashlib.sha256(foreign).hexdigest()
+        self.bucket.objects[mkey] = json.dumps(manifest).encode()
+        r = self.m.run("backup", "verify")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("does not open it", r.stderr)
+
+    def test_the_app_can_run_the_check(self):
+        self.assertEqual(self.setup_backup().returncode, 0)
+        self.m.ok("backup")
+        g = self.m.gui()
+        r = g.ok("/api/backup/verify", {})
+        self.assertTrue(r["current"])
+        self.assertTrue(r["verified"])
+
+
 if __name__ == "__main__":
     unittest.main()

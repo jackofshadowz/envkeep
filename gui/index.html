@@ -925,6 +925,7 @@ const ACT={get:'Read',reveal:'Revealed',add:'Added',update:'Changed',remove:'Del
   autolock:'Auto-locked',sync:'Synced','add-member':'Member added','remove-member':'Member removed',
   'rotate-identity':'Key rotated','protect-key':'Passphrase set','unprotect-key':'Passphrase removed',
   '2fa-enable':'2FA turned on','2fa-disable':'2FA turned off',env:'Project loaded',show:'Inspected',backup:'Backed up',
+  'machine-add':'Machine key added','machine-remove':'Machine key removed','backup-verify':'Backup checked',
   restore:'Restored',purge:'Deleted forever',run:'Command run',scan:'Scanned for leaks',remind:'Reminder changed','auto-unlock':'Automatic unlock'};
 const ACT_W=new Set(['add','update','field','note','tag','rename','import','add-member','rotate-identity','protect-key','2fa-enable','restore','remind']);
 const ACT_D=new Set(['remove','remove-member','unprotect-key','2fa-disable','purge']);
@@ -1109,7 +1110,16 @@ function renderSettings(){
     opt('Appearance','Follow macOS, or pick one.',
       seg([['auto','Auto'],['light','Light'],['dark','Dark']],theme,v=>{localStorage.setItem('envkeep-theme',v);applyTheme();render();})));
 
-  body.append(h('div',{class:'settings'},protection,tf,kp,backupSection(j),team,here));
+  const ms=(S.data&&S.data.machines)||[];
+  const machines=h('section',null,h('h2',null,'Machine keys',h('span',{class:'state'},String(ms.length))),
+    h('p',{class:'lede'},'A key for a sandbox, a CI job or another computer. It opens only the projects it was given, and it cannot change anything.'),
+    ms.length?h('div',{class:'kv'},ms.map(m=>h('div',{class:'kv-row'},
+      h('span',{class:'k',title:m.name},m.name),h('span',{class:'v',title:m.projects.join(', ')},m.projects.join(', ')),
+      h('button',{class:'icon danger',title:'Remove '+m.name,html:I.trash,onclick:async()=>{
+        if(!await confirmBox('Remove '+m.name+'?','Its bundle is deleted. A copy that machine already holds still opens with its key, so rotate those secrets if the key may have leaked.','Remove machine',true))return;
+        try{await api('/api/machine-remove',{name:m.name});toast('Removed '+m.name);await load(true);render();}catch(e){fail(e);}}})))):null,
+    h('p',{class:'hint'},'Make one with envkeep machine add NAME PROJECT --key-out FILE. The key is shown once, so it is created from the command line.'));
+  body.append(h('div',{class:'settings'},protection,tf,kp,backupSection(j),team,machines,here));
   return pane;
 }
 
@@ -1136,7 +1146,8 @@ function backupSection(j){
       catch(e){fail(e);}
       render();}},'Back up now');
     sec.append(h('div',{class:'kv'},
-      [['Bucket',b.bucket+(b.transport==='wrangler'?' (through wrangler)':'')],['Last backup',when],['Your key',keyLine]].map(([k,v])=>
+      [['Bucket',b.bucket+(b.transport==='wrangler'?' (through wrangler)':'')],['Last backup',when],
+       ['Last checked',b.verified?fmtWhen(b.verified)+'. It restored and your key opened it':'Never'],['Your key',keyLine]].map(([k,v])=>
         h('div',{class:'cmd'},h('span',{class:'what'},k),h('code',{title:v},v)))),
       b.error?h('p',{class:'hint warn'},'The last backup did not finish: '+b.error):null,
       opt('Back up after every change','Runs in the background a moment after you save, from the app or the command line.',
@@ -1146,7 +1157,13 @@ function backupSection(j){
         h('input',{class:'field num',type:'number',min:1,value:b.keep,'aria-label':'Snapshots to keep',
           onchange:async e=>{try{S.backup=await api('/api/backup/config',{keep:Math.max(1,parseInt(e.target.value||'30',10))});
             toast('Keeping the newest '+S.backup.keep+' snapshots');}catch(err){fail(err);}render();}})),
-      h('div',{class:'inline'},btn,h('button',{class:'btn quiet',onclick:()=>{S.backupEdit=true;render();}},'Change bucket')),
+      h('div',{class:'inline'},btn,
+        h('button',{class:'btn',onclick:async e=>{const t=e.currentTarget;t.disabled=true;t.textContent='Checking…';
+          try{const r=await api('/api/backup/verify',{});S.backup=r;
+            toast('Snapshot '+r.id+' restores, and your key opens it');}
+          catch(err){fail(err);}
+          render();}},'Check the latest backup'),
+        h('button',{class:'btn quiet',onclick:()=>{S.backupEdit=true;render();}},'Change bucket')),
       b.with_key&&b.key_protected?null:h('p',{class:'hint'},'Without your key, a restored vault cannot be opened. Keep a copy of the key somewhere safe, or set a passphrase and include it here.'),
       h('p',{class:'hint'},'Restore with envkeep backup restore --to a-new-folder.'));
     return sec;
