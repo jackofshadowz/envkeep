@@ -173,7 +173,10 @@
        overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .kv-row .v{flex:1;min-width:0;font:12.5px var(--mono);overflow:hidden;text-overflow:ellipsis;
        white-space:nowrap;color:var(--muted)}
-  .kv-row .v.open{color:var(--ink);user-select:all}
+  .kv-row .v.open{color:var(--ink);user-select:all;white-space:pre-wrap;overflow-wrap:anywhere;
+       padding:6px 0;max-height:220px;overflow-y:auto}
+  .kv-row:has(.v.open){align-items:flex-start}
+  .kv-row:has(.v.open) .k{padding-top:7px}
   .cmd{display:flex;align-items:center;gap:8px;padding:6px 6px 6px 12px;
        border-top:1px solid var(--line);min-height:40px}
   .cmd:first-child{border-top:0}
@@ -188,7 +191,9 @@
   .form label{display:block;font-size:12.5px;font-weight:600;color:var(--ink-2);margin:16px 0 5px}
   .form label small{font-weight:400;color:var(--muted);font-size:12px}
   .two{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:10px}
-  .frow{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr) 28px;gap:6px;margin-bottom:6px}
+  .frow{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr) 28px;gap:6px;margin-bottom:6px;
+       align-items:start}
+  .frow .area{min-height:0;resize:none;overflow:hidden}
   .form-actions{display:flex;gap:8px;align-items:center;margin-top:24px;padding-top:16px;
        border-top:1px solid var(--line)}
 
@@ -443,7 +448,9 @@ const exportCmd=n=>'export '+envName(n)+'="$('+getCmd(n)+')"';
 const plural=(n,w)=>n+' '+w+(n===1?'':'s');
 const names=()=>S.data?S.data.secrets:[];
 const tagsOf=n=>(S.data&&S.data.tags[n])||[];
-const metaOf=n=>(S.data&&S.data.meta&&S.data.meta[n])||{fields:[],notes:''};
+const metaOf=n=>(S.data&&S.data.meta&&S.data.meta[n])||{fields:[],notes:'',value:true};
+const hasValue=n=>metaOf(n).value!==false;
+function grow(ta){ta.style.height='auto';ta.style.height=(ta.scrollHeight+2)+'px';}
 function projects(){const m={};for(const n of names()){const f=folderOf(n);m[f]=(m[f]||0)+1;}return m;}
 function allTags(){const m={};for(const n of names())for(const t of tagsOf(n))m[t]=(m[t]||0)+1;return m;}
 function visible(){
@@ -635,8 +642,8 @@ function paintRows(){
     const row=h('div',{class:'row',role:'option',tabIndex:0,'aria-selected':S.sel===n?'true':'false','data-name':n,
       onclick:()=>select(n),onkeydown:e=>{if(e.key==='Enter'){e.preventDefault();select(n);}}},
       h('div',{class:'txt'},h('div',{class:'key'},keyOf(n)),tg.length||m.fields.length||m.notes?meta:null),
-      h('button',{class:'icon quick',title:'Copy value',html:I.copy,
-        onclick:e=>{e.stopPropagation();copyValue(n);}}));
+      hasValue(n)?h('button',{class:'icon quick',title:'Copy value',html:I.copy,
+        onclick:e=>{e.stopPropagation();copyValue(n);}}):null);
     body.append(row);
   }
 }
@@ -644,6 +651,7 @@ function select(n){S.sel=n;S.mode='view';writeHash();
   document.querySelectorAll('.row').forEach(r=>r.setAttribute('aria-selected',r.dataset.name===n?'true':'false'));
   $('#main').classList.toggle('has-sel',!!n);renderDetail();}
 async function copyValue(n){
+  if(!hasValue(n)){toast(keyOf(n)+' has no single value. Copy one of its fields instead.','warn');return;}
   try{const o=await opened(n,'copy');copy(o.d.value,'Copied the value of '+keyOf(n),true);
     if(S.sel===n&&S.mode==='view')renderDetail();}catch(e){fail(e);}
 }
@@ -680,7 +688,8 @@ function renderDetail(){
   const kids=[f?h('div',{class:'path'},f+'/'):null,h('h1',{class:'title'},keyOf(n))];
   if(tg.length)kids.push(h('div',{class:'tags'},tg.map(t=>h('button',{class:'chip',title:'Show everything tagged '+t,
     onclick:()=>go('secrets',{project:null,tags:new Set([t]),sel:n})},'#'+t))));
-  kids.push(strip);
+  kids.push(hasValue(n)?strip
+    :h('p',{class:'hint',style:'margin:0'},'This entry has no single value. What it holds is in its fields and notes.'));
 
   if(m.fields.length){
     kids.push(h('div',{class:'sect'},h('h3',null,'Fields'),h('div',{class:'kv'},m.fields.map(k=>{
@@ -694,9 +703,11 @@ function renderDetail(){
   }
   if(m.notes)kids.push(h('div',{class:'sect'},h('h3',null,'Notes'),h('p',{class:'notes'},m.notes)));
 
-  const cmds=[['Read it',getCmd(n)],['Export it',exportCmd(n)]];
-  if(m.fields.length)cmds.push(['Read a field',getCmd(n)+' --field '+shq(m.fields[0])]);
-  kids.push(h('div',{class:'sect'},h('h3',null,'For your coding agent'),
+  const cmds=hasValue(n)?[['Read it',getCmd(n)],['Export it',exportCmd(n)]]:[];
+  if(hasValue(n)&&m.fields.length)cmds.push(['Read a field',getCmd(n)+' --field '+shq(m.fields[0])]);
+  if(!hasValue(n))m.fields.forEach(k=>cmds.push([k,getCmd(n)+' --field '+shq(k)]));
+  if(!hasValue(n)&&m.notes)cmds.push(['Its note','envkeep note '+shq(n)]);
+  if(cmds.length)kids.push(h('div',{class:'sect'},h('h3',null,'For your coding agent'),
     h('div',{class:'kv'},cmds.map(([what,c])=>h('div',{class:'cmd'},h('span',{class:'what'},what),
       h('code',{title:c},c),h('button',{class:'icon',title:'Copy command',html:I.copy,onclick:()=>copy(c,'Copied the command')})))),
     h('p',{class:'hint'},'These print the value on demand. Nothing is written to disk in plain text.')));
@@ -704,6 +715,7 @@ function renderDetail(){
   pane.replaceChildren(head,h('div',{class:'pane-body'},h('div',{class:'wrap'},kids)));
 }
 async function toggleValue(n){
+  if(!hasValue(n))return;
   try{const o=S.open[n];
     if(o&&o.value){o.value=false;}else{(await opened(n,'reveal')).value=true;}
     renderDetail();}catch(e){fail(e);}
@@ -750,8 +762,9 @@ function editForm(){
   const fieldRows=h('div',{id:'f_fields'});
   const paintFields=()=>{fieldRows.replaceChildren(...form.fields.map((kv,i)=>h('div',{class:'frow'},
     h('input',{class:'field mono',placeholder:'USERNAME',value:kv[0],'aria-label':'Field name',autocomplete:'off',spellcheck:false,oninput:e=>{kv[0]=e.target.value;}}),
-    h('input',{class:'field mono',placeholder:'value',value:kv[1],'aria-label':'Field value',autocomplete:'off',spellcheck:false,oninput:e=>{kv[1]=e.target.value;}}),
-    h('button',{class:'icon danger',type:'button',title:'Remove field',html:I.x,onclick:()=>{form.fields.splice(i,1);paintFields();}}))));};
+    h('textarea',{class:'area mono',rows:1,placeholder:'value',value:kv[1],'aria-label':'Field value',spellcheck:false,oninput:e=>{kv[1]=e.target.value;grow(e.target);}}),
+    h('button',{class:'icon danger',type:'button',title:'Remove field',html:I.x,onclick:()=>{form.fields.splice(i,1);paintFields();}}))));
+    setTimeout(()=>fieldRows.querySelectorAll('textarea').forEach(grow),0);};
   paintFields();paintShape();
   const cancel=()=>{S.mode='view';form=null;if(!S.sel)$('#main').classList.remove('has-sel');renderDetail();};
   const body=h('form',{class:'form wrap',autocomplete:'off',onsubmit:e=>{e.preventDefault();saveForm();},
@@ -762,19 +775,19 @@ function editForm(){
         h('input',{class:'field mono',id:'f_folder',list:'folders',placeholder:'my-app',value:form.folder,autocomplete:'off',spellcheck:false,oninput:e=>{form.folder=e.target.value;}})),
       h('div',null,h('label',{for:'f_name'},'Name'),
         h('input',{class:'field mono',id:'f_name',placeholder:'OPENAI_API_KEY',value:form.name,autocomplete:'off',spellcheck:false,oninput:e=>{form.name=e.target.value;}}))),
-    h('label',{for:'f_value'},'Value'),
+    h('label',{for:'f_value'},'Value ',h('small',null,'any length, any number of lines. Leave it empty for an entry that is only fields or notes')),
     h('textarea',{class:'area mono',id:'f_value',placeholder:'Paste the secret',value:form.value,spellcheck:false,
       oninput:e=>{form.value=e.target.value;paintShape();}}),
     shape,
     h('label',{for:'f_tags'},'Tags ',h('small',null,'separate with spaces')),
     h('input',{class:'field',id:'f_tags',placeholder:'prod db payments',value:form.tags,autocomplete:'off',spellcheck:false,oninput:e=>{form.tags=e.target.value;}}),
-    h('label',null,'Fields ',h('small',null,'a username, URL or anything else that belongs with this secret')),
+    h('label',null,'Fields ',h('small',null,'a username, a URL, a second key. Values can run over several lines')),
     fieldRows,
     h('button',{class:'btn sm',type:'button',onclick:()=>{form.fields.push(['','']);paintFields();
       const r=fieldRows.lastChild;if(r)r.firstChild.focus();}},h('span',{html:I.plus}),'Add a field'),
     h('label',{for:'f_notes'},'Notes ',h('small',null,'never loaded into your shell')),
     h('textarea',{class:'area',id:'f_notes',placeholder:'Rotate quarterly. Owned by payments.',value:form.notes,
-      style:'min-height:56px',oninput:e=>{form.notes=e.target.value;}}),
+      style:'min-height:96px',oninput:e=>{form.notes=e.target.value;}}),
     h('div',{class:'form-actions'},
       h('button',{class:'btn primary',id:'f_save'},isNew?'Add secret':'Save changes'),
       h('button',{class:'btn quiet',type:'button',onclick:cancel},'Cancel'),
@@ -790,10 +803,11 @@ function editForm(){
 async function saveForm(){
   const folder=form.folder.trim().replace(/^\/+|\/+$/g,''),name=form.name.trim().replace(/^\/+|\/+$/g,'');
   if(!name){toast('Give the secret a name','bad');$('#f_name').focus();return;}
-  if(!form.value){toast('Paste a value to store','bad');$('#f_value').focus();return;}
   let full=folder?folder+'/'+name:name;
   const fields={};
   for(const [k,v] of form.fields){const key=k.trim();if(key)fields[key]=v;}
+  if(!form.value&&!Object.keys(fields).length&&!form.notes.trim()){
+    toast('Add a value, a field or a note','bad');$('#f_value').focus();return;}
   const tags=form.tags.split(/[\s,]+/).map(t=>t.replace(/^#/,'')).filter(Boolean);
   const btn=$('#f_save');btn.disabled=true;
   try{
@@ -1000,7 +1014,7 @@ function palette(){
   Object.keys(allTags()).sort().forEach(t=>cmds.push({kind:'Tag',mono:'#'+t,run:()=>go('secrets',{project:null,tags:new Set([t]),sel:null})}));
   names().forEach(n=>{
     cmds.push({kind:'Open',mono:n,run:()=>go('secrets',{project:null,tags:new Set(),sel:n})});
-    cmds.push({kind:'Copy value',mono:n,run:()=>copyValue(n)});
+    if(hasValue(n))cmds.push({kind:'Copy value',mono:n,run:()=>copyValue(n)});
     cmds.push({kind:'Copy command',mono:n,run:()=>copy(exportCmd(n),'Copied the command')});
   });
   let hits=cmds,idx=0;

@@ -1075,6 +1075,25 @@ def under_prefix(name: str, prefix: str) -> bool:
     return bool(p) and len(n) > len(p) and n[:len(p)] == p
 
 
+def entry_for_write(data: dict, wanted: str, create: bool) -> str:
+    """The key to write to: an existing secret, or — only when asked — a new
+    one. Creation is explicit so a mistyped name never quietly makes an entry."""
+    hit = match_name(data["secrets"], wanted)
+    if hit is not None or not create:
+        return hit if hit is not None else resolve_name(data["secrets"], wanted)
+    name = wanted.strip().strip("/")
+    if not name:
+        die("the name is empty.")
+    return name
+
+
+def require_content(name: str, entry):
+    """An entry has to hold something: a value, a field or a note."""
+    if not (secret_value(entry) or secret_fields(entry) or secret_notes(entry)):
+        die(f'"{name}" would be left with no value, fields or note. '
+            f"Remove it with `envkeep rm` instead.")
+
+
 def set_primary_value(entry, value: str):
     """Return `entry` with its primary value replaced, preserving notes/fields.
     Stays a bare string when there was no metadata."""
@@ -1162,6 +1181,15 @@ def cmd_get(args):
             if usable_cache:
                 kc_set(name, val)
                 cache_index_add(name)
+    if val == "" and not field:
+        # an entry made only of fields and notes: printing nothing would hand
+        # the caller an empty variable that looks like a successful read
+        fields = sorted(secret_fields(decrypt_vault(cfg)["secrets"].get(name)))
+        die(f'"{name}" has no value of its own.'
+            + (" Read one of its fields: "
+               + ", ".join(f'envkeep get {shlex.quote(name)} --field {shlex.quote(k)}'
+                           for k in fields[:3]) if fields
+               else f" See its note with: envkeep note {shlex.quote(name)}"))
     log_access(cfg, "get", name if not field else f"{name}#{field}")
     # raw value to stdout, no trailing decoration → safe for $(...) capture
     sys.stdout.write(val)
@@ -1384,7 +1412,7 @@ def cmd_show(args):
     fields, tags, note = secret_fields(entry), secret_tags(entry), secret_notes(entry)
     log_access(cfg, "show", name)
     print(name)
-    print(f"  value   {value_shape(secret_value(entry))}")
+    print(f"  value   {value_shape(secret_value(entry)) if secret_value(entry) else '(none)'}")
     if fields:
         width = max(len(k) for k in fields)
         for k in sorted(fields):
@@ -1585,18 +1613,42 @@ def cmd_env(args):
              for n, v in sorted(data["secrets"].items()) if under_prefix(n, args.prefix)]
     if not items:
         die(f"no secrets under '{args.prefix}'. Try `envkeep folders`.")
+    # entries that are only fields and notes have nothing to export
+    items = [(k, v) for k, v in items if v != ""]
     for key, val in items:
         if args.dotenv:
-            print(f"{key}={val}")
+            print(f"{key}={dotenv_quote(val)}")
         else:
             print(f"export {key}={shlex.quote(val)}")
 
 
+def dotenv_quote(val: str) -> str:
+    """A .env right-hand side that survives spaces, `#` and line breaks.
+
+    Plain values stay bare. Anything else is quoted — single quotes when
+    possible, because every dotenv parser takes those literally. A quoted
+    value may span lines (a PEM key, a JSON blob), which the common parsers
+    accept and `envkeep import` reads back.
+    """
+    if re.fullmatch(r"[A-Za-z0-9_./:@%+=,-]*", val):
+        return val
+    if "'" not in val:
+        return f"'{val}'"
+    if '"' not in val:
+        return f'"{val}"'
+    return '"' + val.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def parse_env(text: str) -> dict:
-    """Parse KEY=VALUE lines from a .env file (ignores comments/blank/export)."""
+    """Parse KEY=VALUE lines from a .env file (ignores comments/blank/export).
+    A value that opens a quote and does not close it on the same line runs on
+    to the line that does — the way multi-line keys are written in .env files."""
     out = {}
-    for line in text.splitlines():
-        line = line.strip()
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
         if not line or line.startswith("#"):
             continue
         if line.startswith("export "):
@@ -1605,6 +1657,14 @@ def parse_env(text: str) -> dict:
             continue
         k, v = line.split("=", 1)
         k, v = k.strip(), v.strip()
+        if v[:1] in ("'", '"') and (len(v) < 2 or v[-1] != v[0]):
+            quote, rest = v[0], [v]
+            while i < len(lines):
+                rest.append(lines[i])
+                i += 1
+                if rest[-1].rstrip().endswith(quote):
+                    break
+            v = "\n".join(rest).rstrip()
         if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
             v = v[1:-1]
         if k:
@@ -1812,12 +1872,19 @@ def cmd_rm(args):
 def cmd_note(args):
     """Show, set, or clear a secret's note (freeform metadata, never exported)."""
     cfg = require_config()
-    writing = args.clear or args.text is not None
+    text = args.text
+    if args.stdin:
+        if text is not None:
+            die("give the note as an argument or with --stdin, not both.")
+        text = sys.stdin.read().rstrip("\n")   # before git/age can inherit stdin
+        if not text:
+            die("--stdin was given but there was nothing on stdin.")
+    writing = args.clear or text is not None
     if writing:
         git_sync_pull(cfg)
     data = decrypt_vault(cfg)
-    name = resolve_name(data["secrets"], args.name)
-    entry = data["secrets"][name]
+    name = entry_for_write(data, args.name, args.create and text is not None)
+    entry = data["secrets"].get(name, "")
     if not writing:
         cur = secret_notes(entry)
         print(cur if cur else "(no note)")
@@ -1827,7 +1894,8 @@ def cmd_note(args):
             sys.stdout.flush()                     # keep the two lines in order
             info("(this secret has extra fields: " + ", ".join(sorted(fields)) + ")")
         return
-    data["secrets"][name] = with_meta(entry, notes="" if args.clear else args.text)
+    data["secrets"][name] = with_meta(entry, notes="" if args.clear else text)
+    require_content(name, data["secrets"][name])
     encrypt_vault(cfg, data)
     git_commit_push(cfg, f"{'clear note on' if args.clear else 'note on'} {name}")
     log_access(cfg, "note", name)
@@ -1870,8 +1938,9 @@ def cmd_field(args):
     if mutate:
         git_sync_pull(cfg)
     data = decrypt_vault(cfg)
-    name = resolve_name(data["secrets"], args.name)
-    entry = data["secrets"][name]
+    name = entry_for_write(data, args.name,
+                           args.create and spec is not None and not args.rm)
+    entry = data["secrets"].get(name, "")
     fields = secret_fields(entry)
 
     if spec is None:                              # list field names
@@ -1911,6 +1980,7 @@ def cmd_field(args):
         return
 
     data["secrets"][name] = with_meta(entry, fields=fields)
+    require_content(name, data["secrets"][name])
     encrypt_vault(cfg, data)
     git_commit_push(cfg, f"{action} on {name}")
     log_access(cfg, "field", name)
@@ -2198,7 +2268,8 @@ def cmd_gui(args):
                          "tags": {n: secret_tags(v) for n, v in data["secrets"].items()},
                          # field names and notes — never a value
                          "meta": {n: {"fields": sorted(secret_fields(v)),
-                                      "notes": secret_notes(v)}
+                                      "notes": secret_notes(v),
+                                      "value": bool(secret_value(v))}
                                   for n, v in data["secrets"].items()},
                          "git": is_git_repo(cfg),
                          "cache": cfg.get("cache", "none"),
@@ -2300,14 +2371,18 @@ def cmd_gui(args):
                     # or fields shouldn't need the secret itself revealed)
                     if value is None and existed:
                         value = secret_value(data["secrets"][name])
-                    if not value:
-                        raise ValueError("a value is required")
-                    entry = set_primary_value(data["secrets"].get(name), value)
+                    value = value or ""
+                    entry = set_primary_value(data["secrets"].get(name, ""), value)
                     # the GUI explicitly manages metadata; apply it when sent
                     notes, fields = payload.get("notes"), payload.get("fields")
                     tags = payload.get("tags")
                     if notes is not None or fields is not None or tags is not None:
                         entry = with_meta(entry, notes=notes, fields=fields, tags=tags)
+                    # a value is optional — a login is fields, a runbook is a
+                    # note — but an entry has to hold something
+                    if not (secret_value(entry) or secret_fields(entry)
+                            or secret_notes(entry)):
+                        raise ValueError("add a value, a field or a note")
                     data["secrets"][name] = entry
                     was_fresh = cache_fresh(cfg)
                     encrypt_vault(cfg, data)
@@ -2697,7 +2772,10 @@ INDEX_HTML = r"""<!doctype html>
        overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .kv-row .v{flex:1;min-width:0;font:12.5px var(--mono);overflow:hidden;text-overflow:ellipsis;
        white-space:nowrap;color:var(--muted)}
-  .kv-row .v.open{color:var(--ink);user-select:all}
+  .kv-row .v.open{color:var(--ink);user-select:all;white-space:pre-wrap;overflow-wrap:anywhere;
+       padding:6px 0;max-height:220px;overflow-y:auto}
+  .kv-row:has(.v.open){align-items:flex-start}
+  .kv-row:has(.v.open) .k{padding-top:7px}
   .cmd{display:flex;align-items:center;gap:8px;padding:6px 6px 6px 12px;
        border-top:1px solid var(--line);min-height:40px}
   .cmd:first-child{border-top:0}
@@ -2712,7 +2790,9 @@ INDEX_HTML = r"""<!doctype html>
   .form label{display:block;font-size:12.5px;font-weight:600;color:var(--ink-2);margin:16px 0 5px}
   .form label small{font-weight:400;color:var(--muted);font-size:12px}
   .two{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:10px}
-  .frow{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr) 28px;gap:6px;margin-bottom:6px}
+  .frow{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr) 28px;gap:6px;margin-bottom:6px;
+       align-items:start}
+  .frow .area{min-height:0;resize:none;overflow:hidden}
   .form-actions{display:flex;gap:8px;align-items:center;margin-top:24px;padding-top:16px;
        border-top:1px solid var(--line)}
 
@@ -2967,7 +3047,9 @@ const exportCmd=n=>'export '+envName(n)+'="$('+getCmd(n)+')"';
 const plural=(n,w)=>n+' '+w+(n===1?'':'s');
 const names=()=>S.data?S.data.secrets:[];
 const tagsOf=n=>(S.data&&S.data.tags[n])||[];
-const metaOf=n=>(S.data&&S.data.meta&&S.data.meta[n])||{fields:[],notes:''};
+const metaOf=n=>(S.data&&S.data.meta&&S.data.meta[n])||{fields:[],notes:'',value:true};
+const hasValue=n=>metaOf(n).value!==false;
+function grow(ta){ta.style.height='auto';ta.style.height=(ta.scrollHeight+2)+'px';}
 function projects(){const m={};for(const n of names()){const f=folderOf(n);m[f]=(m[f]||0)+1;}return m;}
 function allTags(){const m={};for(const n of names())for(const t of tagsOf(n))m[t]=(m[t]||0)+1;return m;}
 function visible(){
@@ -3159,8 +3241,8 @@ function paintRows(){
     const row=h('div',{class:'row',role:'option',tabIndex:0,'aria-selected':S.sel===n?'true':'false','data-name':n,
       onclick:()=>select(n),onkeydown:e=>{if(e.key==='Enter'){e.preventDefault();select(n);}}},
       h('div',{class:'txt'},h('div',{class:'key'},keyOf(n)),tg.length||m.fields.length||m.notes?meta:null),
-      h('button',{class:'icon quick',title:'Copy value',html:I.copy,
-        onclick:e=>{e.stopPropagation();copyValue(n);}}));
+      hasValue(n)?h('button',{class:'icon quick',title:'Copy value',html:I.copy,
+        onclick:e=>{e.stopPropagation();copyValue(n);}}):null);
     body.append(row);
   }
 }
@@ -3168,6 +3250,7 @@ function select(n){S.sel=n;S.mode='view';writeHash();
   document.querySelectorAll('.row').forEach(r=>r.setAttribute('aria-selected',r.dataset.name===n?'true':'false'));
   $('#main').classList.toggle('has-sel',!!n);renderDetail();}
 async function copyValue(n){
+  if(!hasValue(n)){toast(keyOf(n)+' has no single value. Copy one of its fields instead.','warn');return;}
   try{const o=await opened(n,'copy');copy(o.d.value,'Copied the value of '+keyOf(n),true);
     if(S.sel===n&&S.mode==='view')renderDetail();}catch(e){fail(e);}
 }
@@ -3204,7 +3287,8 @@ function renderDetail(){
   const kids=[f?h('div',{class:'path'},f+'/'):null,h('h1',{class:'title'},keyOf(n))];
   if(tg.length)kids.push(h('div',{class:'tags'},tg.map(t=>h('button',{class:'chip',title:'Show everything tagged '+t,
     onclick:()=>go('secrets',{project:null,tags:new Set([t]),sel:n})},'#'+t))));
-  kids.push(strip);
+  kids.push(hasValue(n)?strip
+    :h('p',{class:'hint',style:'margin:0'},'This entry has no single value. What it holds is in its fields and notes.'));
 
   if(m.fields.length){
     kids.push(h('div',{class:'sect'},h('h3',null,'Fields'),h('div',{class:'kv'},m.fields.map(k=>{
@@ -3218,9 +3302,11 @@ function renderDetail(){
   }
   if(m.notes)kids.push(h('div',{class:'sect'},h('h3',null,'Notes'),h('p',{class:'notes'},m.notes)));
 
-  const cmds=[['Read it',getCmd(n)],['Export it',exportCmd(n)]];
-  if(m.fields.length)cmds.push(['Read a field',getCmd(n)+' --field '+shq(m.fields[0])]);
-  kids.push(h('div',{class:'sect'},h('h3',null,'For your coding agent'),
+  const cmds=hasValue(n)?[['Read it',getCmd(n)],['Export it',exportCmd(n)]]:[];
+  if(hasValue(n)&&m.fields.length)cmds.push(['Read a field',getCmd(n)+' --field '+shq(m.fields[0])]);
+  if(!hasValue(n))m.fields.forEach(k=>cmds.push([k,getCmd(n)+' --field '+shq(k)]));
+  if(!hasValue(n)&&m.notes)cmds.push(['Its note','envkeep note '+shq(n)]);
+  if(cmds.length)kids.push(h('div',{class:'sect'},h('h3',null,'For your coding agent'),
     h('div',{class:'kv'},cmds.map(([what,c])=>h('div',{class:'cmd'},h('span',{class:'what'},what),
       h('code',{title:c},c),h('button',{class:'icon',title:'Copy command',html:I.copy,onclick:()=>copy(c,'Copied the command')})))),
     h('p',{class:'hint'},'These print the value on demand. Nothing is written to disk in plain text.')));
@@ -3228,6 +3314,7 @@ function renderDetail(){
   pane.replaceChildren(head,h('div',{class:'pane-body'},h('div',{class:'wrap'},kids)));
 }
 async function toggleValue(n){
+  if(!hasValue(n))return;
   try{const o=S.open[n];
     if(o&&o.value){o.value=false;}else{(await opened(n,'reveal')).value=true;}
     renderDetail();}catch(e){fail(e);}
@@ -3274,8 +3361,9 @@ function editForm(){
   const fieldRows=h('div',{id:'f_fields'});
   const paintFields=()=>{fieldRows.replaceChildren(...form.fields.map((kv,i)=>h('div',{class:'frow'},
     h('input',{class:'field mono',placeholder:'USERNAME',value:kv[0],'aria-label':'Field name',autocomplete:'off',spellcheck:false,oninput:e=>{kv[0]=e.target.value;}}),
-    h('input',{class:'field mono',placeholder:'value',value:kv[1],'aria-label':'Field value',autocomplete:'off',spellcheck:false,oninput:e=>{kv[1]=e.target.value;}}),
-    h('button',{class:'icon danger',type:'button',title:'Remove field',html:I.x,onclick:()=>{form.fields.splice(i,1);paintFields();}}))));};
+    h('textarea',{class:'area mono',rows:1,placeholder:'value',value:kv[1],'aria-label':'Field value',spellcheck:false,oninput:e=>{kv[1]=e.target.value;grow(e.target);}}),
+    h('button',{class:'icon danger',type:'button',title:'Remove field',html:I.x,onclick:()=>{form.fields.splice(i,1);paintFields();}}))));
+    setTimeout(()=>fieldRows.querySelectorAll('textarea').forEach(grow),0);};
   paintFields();paintShape();
   const cancel=()=>{S.mode='view';form=null;if(!S.sel)$('#main').classList.remove('has-sel');renderDetail();};
   const body=h('form',{class:'form wrap',autocomplete:'off',onsubmit:e=>{e.preventDefault();saveForm();},
@@ -3286,19 +3374,19 @@ function editForm(){
         h('input',{class:'field mono',id:'f_folder',list:'folders',placeholder:'my-app',value:form.folder,autocomplete:'off',spellcheck:false,oninput:e=>{form.folder=e.target.value;}})),
       h('div',null,h('label',{for:'f_name'},'Name'),
         h('input',{class:'field mono',id:'f_name',placeholder:'OPENAI_API_KEY',value:form.name,autocomplete:'off',spellcheck:false,oninput:e=>{form.name=e.target.value;}}))),
-    h('label',{for:'f_value'},'Value'),
+    h('label',{for:'f_value'},'Value ',h('small',null,'any length, any number of lines. Leave it empty for an entry that is only fields or notes')),
     h('textarea',{class:'area mono',id:'f_value',placeholder:'Paste the secret',value:form.value,spellcheck:false,
       oninput:e=>{form.value=e.target.value;paintShape();}}),
     shape,
     h('label',{for:'f_tags'},'Tags ',h('small',null,'separate with spaces')),
     h('input',{class:'field',id:'f_tags',placeholder:'prod db payments',value:form.tags,autocomplete:'off',spellcheck:false,oninput:e=>{form.tags=e.target.value;}}),
-    h('label',null,'Fields ',h('small',null,'a username, URL or anything else that belongs with this secret')),
+    h('label',null,'Fields ',h('small',null,'a username, a URL, a second key. Values can run over several lines')),
     fieldRows,
     h('button',{class:'btn sm',type:'button',onclick:()=>{form.fields.push(['','']);paintFields();
       const r=fieldRows.lastChild;if(r)r.firstChild.focus();}},h('span',{html:I.plus}),'Add a field'),
     h('label',{for:'f_notes'},'Notes ',h('small',null,'never loaded into your shell')),
     h('textarea',{class:'area',id:'f_notes',placeholder:'Rotate quarterly. Owned by payments.',value:form.notes,
-      style:'min-height:56px',oninput:e=>{form.notes=e.target.value;}}),
+      style:'min-height:96px',oninput:e=>{form.notes=e.target.value;}}),
     h('div',{class:'form-actions'},
       h('button',{class:'btn primary',id:'f_save'},isNew?'Add secret':'Save changes'),
       h('button',{class:'btn quiet',type:'button',onclick:cancel},'Cancel'),
@@ -3314,10 +3402,11 @@ function editForm(){
 async function saveForm(){
   const folder=form.folder.trim().replace(/^\/+|\/+$/g,''),name=form.name.trim().replace(/^\/+|\/+$/g,'');
   if(!name){toast('Give the secret a name','bad');$('#f_name').focus();return;}
-  if(!form.value){toast('Paste a value to store','bad');$('#f_value').focus();return;}
   let full=folder?folder+'/'+name:name;
   const fields={};
   for(const [k,v] of form.fields){const key=k.trim();if(key)fields[key]=v;}
+  if(!form.value&&!Object.keys(fields).length&&!form.notes.trim()){
+    toast('Add a value, a field or a note','bad');$('#f_value').focus();return;}
   const tags=form.tags.split(/[\s,]+/).map(t=>t.replace(/^#/,'')).filter(Boolean);
   const btn=$('#f_save');btn.disabled=true;
   try{
@@ -3524,7 +3613,7 @@ function palette(){
   Object.keys(allTags()).sort().forEach(t=>cmds.push({kind:'Tag',mono:'#'+t,run:()=>go('secrets',{project:null,tags:new Set([t]),sel:null})}));
   names().forEach(n=>{
     cmds.push({kind:'Open',mono:n,run:()=>go('secrets',{project:null,tags:new Set(),sel:n})});
-    cmds.push({kind:'Copy value',mono:n,run:()=>copyValue(n)});
+    if(hasValue(n))cmds.push({kind:'Copy value',mono:n,run:()=>copyValue(n)});
     cmds.push({kind:'Copy command',mono:n,run:()=>copy(exportCmd(n),'Copied the command')});
   });
   let hits=cmds,idx=0;
@@ -3722,6 +3811,10 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("note", help="show/set/clear a secret's note (metadata)")
     s.add_argument("name")
     s.add_argument("text", nargs="?", help="note text (omit to show the current note)")
+    s.add_argument("--stdin", action="store_true",
+                   help="read the note from stdin — the way to store several lines")
+    s.add_argument("--create", action="store_true",
+                   help="make a new entry that is only a note, with no value")
     s.add_argument("--clear", action="store_true", help="remove the note")
     s.set_defaults(func=cmd_note)
 
@@ -3738,6 +3831,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="set the field named KEY, taking the value from stdin "
                         "(or a hidden prompt) instead of argv")
     s.add_argument("--rm", action="store_true", help="remove the field named KEY")
+    s.add_argument("--create", action="store_true",
+                   help="make a new entry that is only fields, with no value")
     s.set_defaults(func=cmd_field)
 
     s = sub.add_parser("tag", help="show/add/remove a secret's tags")

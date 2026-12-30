@@ -208,6 +208,76 @@ class Cli(Case):
         self.assertEqual(self.m.get("app/K"), "v")          # the good vault survived
 
 
+class Flexible(Case):
+    """Secrets that are not one line of text: several lines, only fields, only a note."""
+
+    PEM = "-----BEGIN KEY-----\nline one\nline two\n-----END KEY-----"
+
+    def setUp(self):
+        super().setUp()
+        self.m = self.machine().init()
+
+    def test_multi_line_values_fields_and_notes_round_trip(self):
+        self.m.set("app/PEM", self.PEM)
+        self.assertEqual(self.m.get("app/PEM"), self.PEM)
+        self.m.ok("field", "app/PEM", "CHAIN", "--set", stdin=self.PEM + "\n")
+        self.assertEqual(self.m.ok("get", "app/PEM", "--field", "CHAIN"), self.PEM)
+        note = "first line\n\nthird line, after a blank one"
+        self.m.ok("note", "app/PEM", "--stdin", stdin=note + "\n")
+        self.assertEqual(self.m.ok("note", "app/PEM").rstrip("\n"), note)
+
+    def test_an_entry_can_be_only_fields(self):
+        self.m.ok("field", "app/LOGIN", "USERNAME", "--set", "--create", stdin="ops")
+        self.m.ok("field", "app/LOGIN", "PASSWORD", "--set", stdin="hunter2")
+        self.assertEqual(self.m.ok("get", "app/LOGIN", "--field", "PASSWORD"), "hunter2")
+        r = self.m.run("get", "app/LOGIN")
+        self.assertNotEqual(r.returncode, 0)             # never a silent empty read
+        self.assertIn("--field", r.stderr)
+        self.assertIn("(none)", self.m.ok("show", "app/LOGIN"))
+        # without --create a new name is still an error, not a new entry
+        self.assertNotEqual(
+            self.m.run("field", "app/TYPO", "K", "--set", stdin="v").returncode, 0)
+        # removing the last thing it holds is refused
+        self.m.ok("field", "app/LOGIN", "USERNAME", "--rm")
+        self.assertNotEqual(self.m.run("field", "app/LOGIN", "PASSWORD", "--rm").returncode, 0)
+
+    def test_an_entry_can_be_only_a_note(self):
+        self.m.ok("note", "app/RUNBOOK", "--create", "--stdin", stdin="step 1\nstep 2\n")
+        self.assertEqual(self.m.ok("note", "app/RUNBOOK").rstrip("\n"), "step 1\nstep 2")
+        self.assertIn("app/RUNBOOK", self.m.ok("list"))
+        self.assertNotEqual(self.m.run("note", "app/RUNBOOK", "--clear").returncode, 0)
+
+    def test_env_skips_entries_without_a_value_and_dotenv_survives_a_round_trip(self):
+        values = {"PLAIN": "abc123", "SPACED": "two words # not a comment",
+                  "PEM": self.PEM, "QUOTED": "it's"}
+        for k, v in values.items():
+            self.m.set(f"app/{k}", v)
+        self.m.ok("note", "app/RUNBOOK", "--create", "only a note")
+        dotenv = self.m.ok("env", "app", "--dotenv")
+        self.assertNotIn("RUNBOOK", dotenv)
+        self.assertNotIn("RUNBOOK", self.m.ok("env", "app"))
+        src = self.tmp / "proj"
+        src.mkdir()
+        (src / ".env").write_text(dotenv)
+        self.m.ok("import", str(src), "--apply")
+        for k, v in values.items():
+            self.assertEqual(self.m.get(f"proj/{k}"), v, k)
+        # and the shell form evaluates to the same values
+        out = subprocess.run(["bash", "-c", 'eval "$1"; printf %s "$PEM"', "_",
+                              self.m.ok("env", "app")], capture_output=True, text=True)
+        self.assertEqual(out.stdout, self.PEM)
+
+    def test_the_app_can_save_an_entry_with_no_value(self):
+        g = self.m.gui()
+        g.ok("/api/set", {"name": "app/LOGIN", "value": "",
+                          "fields": {"USER": "ops", "KEY": self.PEM}, "notes": "", "tags": []})
+        meta = g.ok("/api/list")["meta"]["app/LOGIN"]
+        self.assertEqual((meta["value"], meta["fields"]), (False, ["KEY", "USER"]))
+        self.assertEqual(g.ok("/api/reveal?name=app%2FLOGIN")["fields"]["KEY"], self.PEM)
+        self.assertEqual(g.call("/api/set", {"name": "app/EMPTY", "value": "",
+                                             "tags": ["x"]})[0], 400)
+
+
 class Rotation(Case):
     def test_rotate_identity_keeps_every_secret_readable(self):
         m = self.machine().init()

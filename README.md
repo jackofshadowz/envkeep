@@ -42,6 +42,7 @@ So you can just tell your coding agent:
 | 🖥️ **Native macOS app** | A real Swift / WKWebView window (not a browser tab) with its own Dock icon and menus. List on the left, the selected secret on the right, light and dark. |
 | ⌨️ **CLI for agents** | `envkeep get NAME` prints one value; `envkeep env project` loads a whole project. |
 | 🗂️ **Projects & folders** | Organise secrets as `project/KEY`; the GUI groups them, the CLI dumps them. |
+| 🧩 **Any shape of secret** | A value can be one line or fifty (PEM keys, JSON). An entry can also be just fields (a login) or just a note (a runbook), with no single value at all. |
 | 🏷️ **Tags** | Label secrets (`prod`, `db`, …) across projects; filter by tag in the app or `envkeep list --tag prod`. |
 | 🧭 **Keyboard first** | ⌘K to jump to any project, secret, or action. Arrow keys move through the list, Space reveals, ⌘C copies. |
 | ⛔ **Decrypt-on-demand** | No plaintext cache by default; optional Keychain cache + one-click **Lock**. |
@@ -145,6 +146,11 @@ envkeep rm   my-app/STRIPE_KEY
 
 # metadata (stored with the secret, never injected by `env`)
 envkeep note  my-app/STRIPE_KEY [text]   # show / set / --clear a note
+envkeep note  my-app/STRIPE_KEY --stdin < notes.txt   # a note of several lines
+envkeep set   my-app/TLS_KEY < key.pem   # multi-line values are stored byte for byte
+# an entry does not need a value: --create makes one that is only fields or a note
+printf '%s' "$PW" | envkeep field my-app/LOGIN PASSWORD --set --create
+envkeep note  my-app/RUNBOOK --create --stdin < runbook.md
 printf '%s' "$V" | envkeep field my-app/LOGIN PASSWORD --set  # extra field, off stdin
 envkeep field my-app/LOGIN [KEY=VAL]     # extra fields (USERNAME, URL, …)
 envkeep tag   my-app/STRIPE_KEY prod db  # add tags (--rm x, --clear, omit to list)
